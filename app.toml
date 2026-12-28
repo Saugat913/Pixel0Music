@@ -1,7 +1,7 @@
 [app]
 name = "Music"
 id = "com.pixelzero.pixel0music"
-version = "1.0.0"
+version = "alpha-v1.0.0"
 build = 1
 
 [ui]
