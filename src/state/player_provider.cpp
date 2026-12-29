@@ -1420,8 +1420,20 @@ void PlayerProvider::clear_upcoming_queue() {
 void PlayerProvider::toggle_play_pause() {
     auto cur = current_track();
     auto& ap = pixelzero::AudioPlayer::instance();
-    if (ap.metadata().id != cur.id) {
+    if (cur.id.empty() && cur.title.empty()) return;
+    // Always re-load & hook native audio stream if track differs OR if native MediaPlayer
+    // was torn down on previous app close / cold restore!
+    if (ap.metadata().id != cur.id || !ap.is_native_loaded()) {
+        float resume_sec = ap.state().position_sec;
         start_playback_for_track(cur);
+        if (resume_sec > 2.0f && resume_sec < std::max(10.0f, cur.duration_sec - 5.0f)) {
+            pixelzero::Compute::run([resume_sec]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+                if (pixelzero::AudioPlayer::instance().is_native_loaded()) {
+                    pixelzero::AudioPlayer::instance().seek(resume_sec);
+                }
+            });
+        }
         return;
     }
     ap.toggle_play_pause();

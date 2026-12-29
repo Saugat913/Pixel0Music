@@ -126,13 +126,13 @@ public class Pixel0PlaybackService extends Service {
             safeNativeAction(0, 0);
             lastPlaying = !lastPlaying;
             publishSessionAndNotification();
-            return START_STICKY;
+            return START_NOT_STICKY;
         } else if (ACTION_NEXT.equals(action)) {
             safeNativeAction(3, 0);
-            return START_STICKY;
+            return START_NOT_STICKY;
         } else if (ACTION_PREV.equals(action)) {
             safeNativeAction(4, 0);
-            return START_STICKY;
+            return START_NOT_STICKY;
         }
 
         if (intent != null) {
@@ -153,7 +153,43 @@ public class Pixel0PlaybackService extends Service {
         }
 
         publishSessionAndNotification();
-        return START_STICKY;
+        return START_NOT_STICKY;
+    }
+
+    private void clearSessionAndNotification() {
+        lastPlaying = false;
+        if (mediaSession != null) {
+            try {
+                PlaybackState stopped = new PlaybackState.Builder()
+                        .setActions(0)
+                        .setState(PlaybackState.STATE_NONE, 0, 0.0f)
+                        .build();
+                mediaSession.setPlaybackState(stopped);
+                mediaSession.setActive(false);
+                mediaSession.release();
+            } catch (Throwable ignored) {}
+            mediaSession = null;
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(Service.STOP_FOREGROUND_REMOVE);
+            } else {
+                stopForeground(true);
+            }
+        } catch (Throwable ignored) {}
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) nm.cancel(NOTIF_ID);
+        } catch (Throwable ignored) {}
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        // User swiped the app away from Recents/Switcher: gracefully stop playback and clear OS Now Playing card!
+        safeNativeAction(2, 0);
+        clearSessionAndNotification();
+        stopSelf();
+        super.onTaskRemoved(rootIntent);
     }
 
     private static Bitmap decodeSquareArtwork(String path) {
@@ -274,11 +310,7 @@ public class Pixel0PlaybackService extends Service {
 
     @Override
     public void onDestroy() {
-        if (mediaSession != null) {
-            mediaSession.setActive(false);
-            mediaSession.release();
-            mediaSession = null;
-        }
+        clearSessionAndNotification();
         super.onDestroy();
     }
 

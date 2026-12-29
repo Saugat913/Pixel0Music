@@ -52,6 +52,7 @@
         <service
             android:name=".Pixel0PlaybackService"
             android:exported="false"
+            android:stopWithTask="true"
             android:foregroundServiceType="mediaPlayback" />
 
         <activity
