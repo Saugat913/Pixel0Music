@@ -367,11 +367,13 @@ void open_track_options_sheet(const Track& track) {
         };
         feedback(profile.more.contains(track.id) ? "Undo more like this" : "More like this",
             "Favor this artist in your mix",[track](Taste& t){
-                if (!t.more.erase(track.id)) { t.more.insert(track.id); t.hidden.erase(track.id); }
+                if (!t.more.erase(track.id)) { t.more.insert(track.id); t.hidden.erase(track.id);
+                    t.preferred_artists[track.id] = track.artist;
+                } else t.preferred_artists.erase(track.id);
             });
         feedback(profile.hidden.contains(track.id) ? "Allow this song" : "Not interested",
             "Change recommendations only",[track](Taste& t){
-                if (!t.hidden.erase(track.id)) { t.hidden.insert(track.id); t.more.erase(track.id); }
+                if (!t.hidden.erase(track.id)) { t.hidden.insert(track.id); t.more.erase(track.id); t.preferred_artists.erase(track.id); }
             });
         if (!track.artist.empty()) feedback(profile.blocked.contains(track.artist) ? "Allow artist" : "Hide artist",
             track.artist,[track](Taste& t){

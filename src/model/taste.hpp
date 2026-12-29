@@ -12,6 +12,9 @@ struct ListeningClock {
     bool skipped() const { return stage == 0 && seconds >= 1 && seconds < 10; }
 };
 
+std::string preference_key(std::string text);
+const std::vector<std::string>& preference_names(bool genres);
+
 struct Taste {
     struct Event {
         Track track;
@@ -19,7 +22,8 @@ struct Taste {
         int64_t time;
     };
     std::vector<Event> events;
-    std::set<std::string> languages, hidden, blocked, more;
+    std::set<std::string> languages, genres, hidden, blocked, more;
+    std::map<std::string,std::string> preferred_artists;
     int discovery = 1;
     bool learn = true;
     std::string path;

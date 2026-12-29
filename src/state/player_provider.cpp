@@ -629,7 +629,12 @@ void PlayerProvider::refresh_personalized_feed() {
             std::advance(choice, (round-1) % taste_.languages.size());
             add_sig(*choice + " songs");
         }
-        for (auto it = taste_.events.rbegin(); it != taste_.events.rend() && signals.size()<2; ++it)
+        if (!taste_.genres.empty()) {
+            auto choice = taste_.genres.begin();
+            std::advance(choice, (round-1) % taste_.genres.size());
+            add_sig(*choice + " music");
+        }
+        for (auto it = taste_.events.rbegin(); it != taste_.events.rend() && signals.size()<3; ++it)
             if (it->points >= 3 && taste_.allows(it->track)) add_sig(it->track.artist);
         // 1. Followed artists (highest affinity — rotate order on each pull!)
         if (!followed_artists_.empty()) {
