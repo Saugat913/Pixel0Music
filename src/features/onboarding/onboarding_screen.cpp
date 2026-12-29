@@ -173,22 +173,22 @@ Widget build_onboarding_screen() {
     static const FeatureCardSpec kSpecs[3] = {
         {
             Icons.sparkles,
-            "Free with", "no ads",
-            "Zero", "interruptions",
+            "Find your", "favorites",
+            "Search by song", "or artist",
             Color::from_rgb(0x7076F4), Color::from_rgb(0x3639A8),
             Color{180, 188, 255, 95}
         },
         {
             Icons.music,
-            "Background", "playback",
-            "Listen with screen off", "",
+            "Your own", "playlists",
+            "Keep songs together", "",
             Color::from_rgb(0xE24A94), Color::from_rgb(0x7A0E46),
             Color{255, 160, 210, 125}
         },
         {
-            Icons.download,
-            "Offline", "available",
-            "Listen without", "internet",
+            Icons.list_music,
+            "Up next", "queue",
+            "Choose what", "plays next",
             Color::from_rgb(0x06C78A), Color::from_rgb(0x046244),
             Color{130, 255, 210, 95}
         }
@@ -286,15 +286,15 @@ Widget build_onboarding_screen() {
                                                 .gap = 3.0f,
                                                 .cross_axis = CrossAxisAlignment::Center,
                                                 .children = {
-                                                    Text("Discover, stream, and download your favorite", {
+                                                    Text("Discover songs and create playlists.", {
                                                         .font_size = 14.0f,
                                                         .color = Color::from_rgb(0xB4A7AC)
                                                     }),
-                                                    Text("music completely free. Connect to sync your", {
+                                                    Text("Your library is stored locally.", {
                                                         .font_size = 14.0f,
                                                         .color = Color::from_rgb(0xB4A7AC)
                                                     }),
-                                                    Text("library across devices.", {
+                                                    Text("Export a backup to take it with you.", {
                                                         .font_size = 14.0f,
                                                         .color = Color::from_rgb(0xB4A7AC)
                                                     })
