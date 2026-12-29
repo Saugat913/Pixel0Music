@@ -130,64 +130,6 @@ Widget sp_section(const std::string& title, std::vector<Widget> rows) {
     });
 }
 
-void open_audio_quality_sheet() {
-    showModalBottomSheet([]() -> Widget {
-        const auto cur = Provider<PlayerProvider>::of().preferences().audio_quality;
-        auto opt = [&](const std::string& name, const std::string& desc) {
-            bool active = (cur == name);
-            Widget r = GestureDetector(
-                GestureCallbacks{.on_tap = [name]() {
-                    Provider<PlayerProvider>::of().set_audio_quality(name);
-                    Navigator::pop();
-                }},
-                Container({
-                    .padding = EdgeInsets::all(12.0f),
-                    .corner_radius = 12.0f,
-                    .color = active ? kSpotifyGreen.with_alpha(26) : Color{255, 255, 255, 10},
-                    .children = {
-                        Row({
-                            .gap = 12.0f,
-                            .cross_axis = CrossAxisAlignment::Center,
-                            .children = {
-                                Expanded({
-                                    .flex = 1.0f,
-                                    .children = {
-                                        Column({
-                                            .gap = 2.0f,
-                                            .children = {
-                                                Text(name, {.font_size = 15.5f, .weight = FontWeight::Bold, .color = Color::from_rgb(0xFFFFFF)}),
-                                                Text(desc, {.font_size = 12.5f, .color = Color::from_rgb(0xA7A7AE)})
-                                            }
-                                        })
-                                    }
-                                }),
-                                active ? Icon(Icons.check_circle, {.size = 20.0f, .color = kSpotifyGreen}) : SizedBox({.width = 20.0f})
-                            }
-                        })
-                    }
-                })
-            );
-            r.jelly_press = true;
-            return r;
-        };
-
-        return DraggableScrollableSheet({
-            .key = "spotify_quality_sheet",
-            .title = "Audio Quality",
-            .height_fraction = MediaQuery::is_landscape() ? 0.85f : 0.48f,
-            .is_dark = true,
-            .ambient_start = Color::from_rgb(0x222226),
-            .ambient_end = Color::from_rgb(0x121214),
-            .on_dismiss = []() { Navigator::pop(); },
-            .children = {
-                opt("High",   "Highest AAC/Opus bitrate — best fidelity"),
-                opt("Normal", "Balanced quality and data usage"),
-                opt("Low",    "Data Saver — fastest caching on cellular")
-            }
-        });
-    });
-}
-
 void open_sign_out_sheet() {
     showModalBottomSheet([]() -> Widget {
         return DraggableScrollableSheet({
@@ -238,7 +180,7 @@ void open_restore_backup_sheet() {
             .ambient_end = Color::from_rgb(0x101014),
             .on_dismiss = []() { Navigator::pop(); },
             .children = {
-                Text("Restore playlists, liked songs, followed artists, queue, and search history from a Music JSON backup.", {
+                Text("Merge likes, artists and searches. Matching playlists and a non-empty imported queue replace existing entries.", {
                     .font_size = 14.0f,
                     .color = Color::from_rgb(0xA7A7AE),
                     .overflow = TextOverflow::Wrap
@@ -267,7 +209,7 @@ void open_restore_backup_sheet() {
                 TextArea({
                     .key = "restore_json_input",
                     .text = *json_input,
-                    .placeholder = "{\"app\": \"Music\", ...}",
+                    .placeholder = "{\"app\": \"Pixel0Music\", ...}",
                     .on_changed = [json_input](const std::string& v) {
                         *json_input = v;
                         Provider<PlayerProvider>::of().notify_listeners();
@@ -508,20 +450,13 @@ Widget build_settings_screen() {
 
     // 3. Playback
     kids.push_back(sp_section("Playback", {
-        sp_switch_row("sp_sw_gapless", Icons.play, "Gapless Playback", "Seamless transitions between tracks",
-                      prefs.gapless_playback, [v = prefs.gapless_playback]() { Provider<PlayerProvider>::of().set_gapless_playback(!v); }),
-        sp_switch_row("sp_sw_norm", Icons.volume, "Normalize Volume", "Keep consistent loudness across songs",
-                      prefs.normalize_volume, [v = prefs.normalize_volume]() { Provider<PlayerProvider>::of().set_normalize_volume(!v); }),
         sp_switch_row("sp_sw_autoplay", Icons.radio, "Autoplay Similar Songs", "Keep music playing with matched radio tracks",
-                      prefs.auto_queue_recs, [v = prefs.auto_queue_recs]() { Provider<PlayerProvider>::of().set_auto_queue_recs(!v); }),
-        sp_switch_row("sp_sw_offline", Icons.download, "Offline Mode", "Play only locally cached tracks",
-                      prefs.offline_mode, [v = prefs.offline_mode]() { Provider<PlayerProvider>::of().set_offline_mode(!v); })
+                      prefs.auto_queue_recs, [v = prefs.auto_queue_recs]() { Provider<PlayerProvider>::of().set_auto_queue_recs(!v); })
     }));
 
-    // 4. Content & Audio Quality
+    // 4. Content
     const std::string detected_reg = prefs.detected_country.empty() ? "US" : prefs.detected_country;
-    kids.push_back(sp_section("Content & Audio Quality", {
-        sp_setting_row(Icons.sliders, "Streaming Quality", "Audio bitrate for online playback", prefs.audio_quality, []() { open_audio_quality_sheet(); }),
+    kids.push_back(sp_section("Content", {
         sp_setting_row(Icons.globe, "Region & Language", "Automatically matched to your location", "Auto (" + detected_reg + ")", nullptr),
         sp_switch_row("sp_sw_lyrics", Icons.lyrics, "Synced Lyrics Auto-Scroll", "Keep active lyric line centered during playback",
                       prefs.lyrics_autoscroll, [v = prefs.lyrics_autoscroll]() { Provider<PlayerProvider>::of().set_lyrics_autoscroll(!v); })
@@ -529,10 +464,10 @@ Widget build_settings_screen() {
 
     // 5. Backup & Restore (Native OS File Picker JSON Export & Import of all user_* SQLite tables!)
     kids.push_back(sp_section("Backup & Restore", {
-        sp_setting_row(Icons.download, "Export Backup (JSON)", "Choose where to save playlists, likes & queue", "Save As", []() {
+        sp_setting_row(Icons.download, "Export Backup (JSON)", "Includes playlists, likes, queue and search history", "Export", []() {
             Provider<PlayerProvider>::of().backup_user_data_json();
         }),
-        sp_setting_row(Icons.upload, "Import Backup (JSON)", "Pick a Music JSON backup file to restore", "Browse", []() {
+        sp_setting_row(Icons.upload, "Import Backup (JSON)", "Merge a Pixel0Music backup into this library", "Restore", []() {
             if (!CacheManager::instance().launch_backup_import([](const std::string& json_str) {
                 if (!json_str.empty()) {
                     Provider<PlayerProvider>::of().restore_user_data_json(json_str);
