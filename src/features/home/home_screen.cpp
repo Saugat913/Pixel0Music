@@ -16,7 +16,7 @@ using namespace pixelzero;
 
 namespace {
 
-// Apple Music Editorial "Top Picks" card — clean borderless artwork + thumbnail-extracted gradient band
+// Apple Music Editorial "Your mix" card — clean borderless artwork + thumbnail-extracted gradient band
 Widget build_editorial_pick_card(const Track& track, const std::string& caption, std::function<void()> on_tap) {
     auto [grad_top, grad_bot] = CacheManager::instance().get_gradient_for_url(track.artwork_url, track.accent_a, track.accent_b);
     Widget card = Container({
@@ -283,15 +283,18 @@ Widget build_home_screen() {
         return build_home_skeleton();
     }
 
-    const auto tracks = player.live_tracks();
+    const auto tracks = player.recommendations();
+    const size_t quick = std::min<size_t>(4, tracks.size());
+    const size_t picks_end = std::min(quick + 5, tracks.size());
+    const size_t discovery_end = std::min(picks_end + 7, tracks.size());
     auto shared_tracks = std::make_shared<const std::vector<Track>>(tracks);
     const auto home_cards = player.home_cards();
-    const auto prefs = player.preferences();
+
     const auto playlists = player.playlists();
 
     // 1. Top Picks Editorial Cards
     std::vector<Widget> top_picks;
-    for (size_t i = 0; i < std::min<size_t>(8, tracks.size()); ++i) {
+    for (size_t i = quick; i < picks_end; ++i) {
         const auto& t = tracks[i];
         std::string cap = t.artist + " • " + t.album;
         top_picks.push_back(build_editorial_pick_card(t, cap, [shared_tracks, i]() {
@@ -372,25 +375,10 @@ Widget build_home_screen() {
                 }
             }));
         }
-    } else {
-        for (size_t i = 0; i < std::min<size_t>(10, tracks.size()); ++i) {
-            const auto& t = tracks[(i + 2) % tracks.size()];
-            AlbumItem item{t.id, t.title, t.artist, "", t.artwork_url, "", t.accent_a, t.accent_b};
-            recent_cards.push_back(build_album_card(item, [shared_tracks, idx = (i + 2) % tracks.size()]() {
-                Provider<PlayerProvider>::of().play_queue_shared(shared_tracks, idx);
-            }));
-        }
     }
 
-    // 5. Personalized Shelf: organic based on recent searches or detected region (NO hardcoded artists!)
-    const auto searches = player.recent_searches();
-    std::string fav_artist_title = !searches.empty()
-        ? ("Inspired by \"" + searches[0] + "\"")
-        : (!prefs.detected_country.empty() ? ("Trending in " + prefs.detected_country) : "Fresh Discoveries");
     std::vector<Widget> discovery_cards;
-    size_t start_disc = tracks.size() > 6 ? 6 : 0;
-    for (size_t i = 0; i < std::min<size_t>(10, tracks.size()); ++i) {
-        size_t idx = (start_disc + i) % tracks.size();
+    for (size_t idx = picks_end; idx < discovery_end; ++idx) {
         const auto& t = tracks[idx];
         AlbumItem item{t.id, t.title, t.artist, "", t.artwork_url, "", t.accent_a, t.accent_b};
         discovery_cards.push_back(build_album_card(item, [shared_tracks, idx]() {
@@ -400,8 +388,8 @@ Widget build_home_screen() {
 
     // 6. Top Songs
     std::vector<Widget> song_rows;
-    size_t song_count = std::min<size_t>(14, tracks.size());
-    for (size_t i = 0; i < song_count; ++i) {
+    size_t song_count = tracks.size();
+    for (size_t i = discovery_end; i < song_count; ++i) {
         song_rows.push_back(build_track_row(tracks[i], i + 1 < song_count));
     }
 
@@ -423,21 +411,6 @@ Widget build_home_screen() {
               .size = 19.0f,
               .color = signed_in ? Color::from_rgb(0x1ED760) : Color::from_rgb(0xFFFFFF)
           }));
-
-    // Time-of-day personalized greeting (Spotify + Apple Music style!)
-    std::time_t now_t = std::time(nullptr);
-    std::tm* lt = std::localtime(&now_t);
-    int hr = lt ? lt->tm_hour : 12;
-    std::string greeting = (hr < 12) ? "Good Morning" : (hr < 17 ? "Good Afternoon" : "Good Evening");
-    if (signed_in && !prof.name.empty()) {
-        std::string first = prof.name;
-        auto sp = first.find(' ');
-        if (sp != std::string::npos) first = first.substr(0, sp);
-        // Never display generic fallback labels like "YouTube" or "Guest" in the personal greeting!
-        if (first != "YouTube" && first != "Guest" && first != "Pixel0Music" && first != "Music" && first != "User") {
-            greeting += ", " + first;
-        }
-    }
 
     // Clean Branded Home Header: [Logo] Music -------gap------- [Profile]
     std::string logo_path = CacheManager::instance().cache_dir() + "/app_logo.png";
@@ -497,17 +470,34 @@ Widget build_home_screen() {
                         }
                     }),
                     SizedBox({.height = 2.0f}),
-                    Text(greeting, {.font_size = 24.0f, .weight = FontWeight::Bold, .color = Color::from_rgb(0xFFFFFF), .overflow = TextOverflow::Ellipsis, .max_lines = 1})
+                    Text("Made for you", {.font_size = 24.0f, .weight = FontWeight::Bold, .color = Color::from_rgb(0xFFFFFF), .overflow = TextOverflow::Ellipsis, .max_lines = 1})
                 }
             })
         }
     }));
 
+    const auto mode = player.taste().discovery;
+    std::vector<Widget> choices;
+    for (int i=0; i<3; ++i) {
+        choices.push_back(Expanded({.flex=1, .children={Button({
+            .label = i==0 ? "Familiar" : i==1 ? "Balanced" : "Explore",
+            .height=44.0f, .corner_radius=22.0f,
+            .color=Color::from_rgb(i==mode ? 0x67EDAB : 0x232329),
+            .text_color=Color::from_rgb(i==mode ? 0x082417 : 0xFFFFFF),
+            .on_tap=[i](){Provider<PlayerProvider>::of().edit_taste([i](Taste& t){t.discovery=i;});}
+        })}}));
+    }
+    home_children.push_back(Padding({.padding=EdgeInsets::symmetric(12.0f,0.0f),
+        .children={Row({.gap=6.0f,.children=std::move(choices)})}}));
+    if (tracks.empty()) home_children.push_back(Padding({.padding=EdgeInsets::all(16.0f),
+        .children={Text("Like songs or follow artists to shape this mix. Pull down to refresh.",
+            {.font_size=15.0f,.color=Color::from_rgb(0xBDBDC6)})}}));
+
     // Spotify-Style Edge-to-Edge Quick Access Grid (2 cols Portrait, 3 cols Landscape — 12dp outer, 8dp mid gap!)
     if (!tracks.empty()) {
         const size_t cols = MediaQuery::is_landscape() ? 3 : 2;
         std::vector<Widget> qa_rows;
-        size_t qa_n = std::min<size_t>(6, tracks.size());
+        size_t qa_n = quick;
         for (size_t i = 0; i < qa_n; i += cols) {
             std::vector<Widget> pair;
             for (size_t j = 0; j < cols && (i + j) < qa_n; ++j) {
@@ -606,14 +596,13 @@ Widget build_home_screen() {
         }));
     }
 
-    // Top Picks
-    home_children.push_back(Column({
+    if (!top_picks.empty()) home_children.push_back(Column({
         .gap = 12.0f,
         .cross_axis = CrossAxisAlignment::Stretch,
         .children = {
             Padding({
                 .padding = EdgeInsets::symmetric(12.0f, 0.0f),
-                .children = {IosText::title2("Top Picks", Color::from_rgb(0xFFFFFF))}
+                .children = {IosText::title2("Your mix", Color::from_rgb(0xFFFFFF))}
             }),
             ScrollView({
                 .key = "home_top_picks_carousel",
@@ -625,8 +614,7 @@ Widget build_home_screen() {
         }
     }));
 
-    // Artists For You
-    home_children.push_back(Column({
+    if (!artist_circles.empty()) home_children.push_back(Column({
         .gap = 12.0f,
         .cross_axis = CrossAxisAlignment::Stretch,
         .children = {
@@ -683,8 +671,7 @@ Widget build_home_screen() {
         }));
     }
 
-    // Recently Played >
-    home_children.push_back(Column({
+    if (!recent_cards.empty()) home_children.push_back(Column({
         .gap = 12.0f,
         .cross_axis = CrossAxisAlignment::Stretch,
         .children = {
@@ -711,14 +698,13 @@ Widget build_home_screen() {
         }
     }));
 
-    // Personalized Discovery Carousel (Because You Like <Artist>)
-    home_children.push_back(Column({
+    if (!discovery_cards.empty()) home_children.push_back(Column({
         .gap = 12.0f,
         .cross_axis = CrossAxisAlignment::Stretch,
         .children = {
             Padding({
                 .padding = EdgeInsets::symmetric(12.0f, 0.0f),
-                .children = {IosText::title2(fav_artist_title, Color::from_rgb(0xFFFFFF))}
+                .children = {IosText::title2("More to explore", Color::from_rgb(0xFFFFFF))}
             }),
             ScrollView({
                 .key = "home_discovery_carousel",
@@ -730,8 +716,7 @@ Widget build_home_screen() {
         }
     }));
 
-    // Top Songs
-    home_children.push_back(Padding({
+    if (!song_rows.empty()) home_children.push_back(Padding({
         .padding = EdgeInsets::symmetric(12.0f, 0.0f),
         .children = {
             Column({
@@ -741,15 +726,15 @@ Widget build_home_screen() {
                     Row({
                         .cross_axis = CrossAxisAlignment::Center,
                         .children = {
-                            IosText::title2("Top Songs", Color::from_rgb(0xFFFFFF)),
+                            IosText::title2("Keep listening", Color::from_rgb(0xFFFFFF)),
                             Spacer(),
                             TintedButton({
                                 .label = "Play All",
                                 .height = 32.0f,
                                 .accent = Color::from_rgb(0x1ED760),
                                 .is_dark = true,
-                                .on_tap = [tracks]() {
-                                    Provider<PlayerProvider>::of().play_queue(tracks, 0);
+                                .on_tap = [tracks, discovery_end]() {
+                                    Provider<PlayerProvider>::of().play_queue(tracks, discovery_end);
                                 }
                             })
                         }

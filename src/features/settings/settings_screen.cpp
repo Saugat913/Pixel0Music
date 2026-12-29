@@ -130,6 +130,92 @@ Widget sp_section(const std::string& title, std::vector<Widget> rows) {
     });
 }
 
+void open_preferences(bool genres) {
+    struct Filter {
+        std::string query;
+        size_t page = 0;
+        bool selected = false;
+    };
+    auto filter = std::make_shared<Filter>();
+    showModalBottomSheet([genres,filter]() -> Widget {
+        const auto profile = Provider<PlayerProvider>::of().taste();
+        const auto& selected = genres ? profile.genres : profile.languages;
+        auto searchable = [](std::string text) {
+            auto key = preference_key(std::move(text));
+            std::erase_if(key, [](char c){ return c=='-' || c==' ' || c=='&'; });
+            return key;
+        };
+        const auto query = searchable(filter->query);
+        constexpr size_t page_size = 12;
+        std::vector<std::string> matches;
+        for (const auto& name : preference_names(genres)) {
+            auto key = preference_key(name);
+            if ((!filter->selected || selected.contains(key)) && searchable(key).find(query)!=std::string::npos)
+                matches.push_back(name);
+        }
+        if (filter->page*page_size >= matches.size()) filter->page = 0;
+        const size_t first = filter->page*page_size;
+        const size_t last = std::min(first+page_size,matches.size());
+        std::vector<Widget> rows;
+        rows.push_back(TextField({
+            .key = genres ? "genre_query" : "language_query",
+            .text = filter->query,
+            .placeholder = genres ? "Search genres" : "Search languages",
+            .leading_icon = Icons.search,
+            .on_changed = [filter](const std::string& value) {
+                filter->query=value;
+                filter->page=0;
+                Provider<PlayerProvider>::of().notify_listeners();
+            }
+        }));
+        rows.push_back(sp_switch_row("selected_only", Icons.music, "Selected only",
+            std::to_string(selected.size())+" selected • Auto-saved", filter->selected, [filter](){
+                filter->selected=!filter->selected;
+                filter->page=0;
+                Provider<PlayerProvider>::of().notify_listeners();
+            }));
+        if (matches.empty()) rows.push_back(Text("No matches. Try another search or show all."));
+        if (matches.size()>page_size) {
+            auto step = [filter](int delta) {
+                return Button({
+                    .label = delta<0 ? "Previous" : "Next",
+                    .height = 38, .corner_radius = 19,
+                    .color = Color{255,255,255,22}, .text_color = Color::from_rgb(0xFFFFFF),
+                    .on_tap = [filter,delta](){
+                        if (delta>0) ++filter->page;
+                        else if (filter->page) --filter->page;
+                        Provider<PlayerProvider>::of().notify_listeners();
+                    }
+                });
+            };
+            rows.push_back(Row({.gap=8, .cross_axis=CrossAxisAlignment::Center, .children={
+                first ? Expanded({.flex=1, .children={step(-1)}}) : Expanded({.flex=1, .children={SizedBox({.height=38})}}),
+                Text(std::to_string(first+1)+"–"+std::to_string(last)+" of "+std::to_string(matches.size())),
+                last<matches.size() ? Expanded({.flex=1, .children={step(1)}}) : Expanded({.flex=1, .children={SizedBox({.height=38})}})
+            }}));
+        }
+        for (auto i=first; i<last; ++i) {
+            const auto key = preference_key(matches[i]);
+            rows.push_back(sp_switch_row((genres?"genre_":"lang_")+key,
+                genres ? Icons.music : Icons.globe, matches[i], "", selected.contains(key), [genres,key](){
+                    Provider<PlayerProvider>::of().edit_taste([genres,key](Taste& t){
+                        auto& choices = genres ? t.genres : t.languages;
+                        if (!choices.erase(key)) choices.insert(key);
+                    });
+                }));
+        }
+        return DraggableScrollableSheet({
+            .key = genres ? "genre_sheet" : "language_sheet",
+            .title = genres ? "Genres" : "Languages",
+            .height_fraction = .94f, .is_dark = true,
+            .ambient_start = Color::from_rgb(0x1E1E24),
+            .ambient_end = Color::from_rgb(0x121214),
+            .on_dismiss = [](){ Navigator::pop(); },
+            .children = std::move(rows)
+        });
+    });
+}
+
 void open_sign_out_sheet() {
     showModalBottomSheet([]() -> Widget {
         return DraggableScrollableSheet({
@@ -448,6 +534,24 @@ Widget build_settings_screen() {
     });
     kids.push_back(std::move(profile_card));
 
+    const auto taste = player.taste();
+    std::vector<Widget> controls;
+    controls.push_back(sp_switch_row("learn", Icons.music, "Learn from listening", "Use plays and early skips on this device",
+        taste.learn, [](){ Provider<PlayerProvider>::of().edit_taste([](Taste& t){ t.learn=!t.learn; }); }));
+    for (bool genres : {false,true}) {
+        const auto count = genres ? taste.genres.size() : taste.languages.size();
+        controls.push_back(sp_setting_row(genres ? Icons.music : Icons.globe,
+            genres ? "Genres" : "Languages", count ? std::to_string(count)+" selected" : "All welcome",
+            "Choose", [genres](){ open_preferences(genres); }));
+    }
+    controls.push_back(sp_setting_row(Icons.trash,"Reset recommendations","Clear listening, feedback and preferences","",[](){
+        showDialog({.title="Reset recommendations?",.message="Your liked songs and playlists will stay.",
+            .cancel_label="Cancel",.confirm_label="Reset",.on_confirm=[](){
+                Provider<PlayerProvider>::of().edit_taste([](Taste& t){ t=Taste{.learn=t.learn, .path=t.path}; });
+            }});
+    }));
+    kids.push_back(sp_section("Recommendations",std::move(controls)));
+
     // 3. Playback
     kids.push_back(sp_section("Playback", {
         sp_switch_row("sp_sw_autoplay", Icons.radio, "Autoplay Similar Songs", "Keep music playing with matched radio tracks",
@@ -457,7 +561,7 @@ Widget build_settings_screen() {
     // 4. Content
     const std::string detected_reg = prefs.detected_country.empty() ? "US" : prefs.detected_country;
     kids.push_back(sp_section("Content", {
-        sp_setting_row(Icons.globe, "Region & Language", "Automatically matched to your location", "Auto (" + detected_reg + ")", nullptr),
+        sp_setting_row(Icons.globe, "Region", "Automatically matched to your location", "Auto (" + detected_reg + ")", nullptr),
         sp_switch_row("sp_sw_lyrics", Icons.lyrics, "Synced Lyrics Auto-Scroll", "Keep active lyric line centered during playback",
                       prefs.lyrics_autoscroll, [v = prefs.lyrics_autoscroll]() { Provider<PlayerProvider>::of().set_lyrics_autoscroll(!v); })
     }));

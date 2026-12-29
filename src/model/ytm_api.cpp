@@ -350,7 +350,7 @@ void YtmApi::fetch_home_async(
 
             // 2) Organic personalization from user's own searches + regional top music!
             std::vector<std::string> queries;
-            for (size_t i = 0; i < std::min<size_t>(2, searches.size()); ++i) {
+            for (size_t i = 0; i < std::min<size_t>(5, searches.size()); ++i) {
                 queries.push_back(searches[i]);
             }
             if (country == "NP") {
@@ -391,10 +391,25 @@ void YtmApi::fetch_home_async(
                     if (!b.empty()) vbuckets.push_back(std::move(b));
                 } catch (...) {}
             }
+            // Keep room for personalized searches even when Home fills the pool.
+            // Refill from the displaced shelf if searches fail or overlap.
+            std::vector<Track> overflow;
+            if (!searches.empty() && tracks.size() > 18) {
+                for (size_t i=18; i<tracks.size(); ++i) {
+                    seen_ids.erase(tracks[i].id);
+                    overflow.push_back(std::move(tracks[i]));
+                }
+                tracks.resize(18);
+            }
             for (size_t round = 0; round < 6 && tracks.size() < 32; ++round) {
                 for (const auto& b : vbuckets) {
                     if (round < b.size() && tracks.size() < 32) add_track_unique(b[round]);
                 }
+            }
+
+            for (auto& track : overflow) {
+                if (tracks.size() >= 32) break;
+                add_track_unique(std::move(track));
             }
 
             // 3) Expand YouTube Music Radio on first Quick Pick for true personalized discovery!
