@@ -108,7 +108,7 @@ PlayerProvider::PlayerProvider() {
             seek_normalized(0.0f);
             if (!is_playing()) toggle_play_pause();
         } else {
-            next_track();
+            next_track(true);
         }
     });
     pixelzero::AudioPlayer::instance().set_remote_transport_handlers(
@@ -439,6 +439,8 @@ void PlayerProvider::bootstrap_live_catalog() {
             liked_file_ = cdir + "/liked_tracks.json";
             prefs_file_ = root + "/user_prefs.json";
             profile_file_ = cdir + "/user_profile.json";
+            taste_.load(root + "/listening_v1.json");
+            rebuild_history_locked();
             load_prefs_locked();
             load_profile_locked();
 
@@ -605,7 +607,7 @@ void PlayerProvider::bootstrap_live_catalog() {
 }
 
 void PlayerProvider::refresh_personalized_feed() {
-    if (home_loading_ && !live_tracks_.empty()) return;
+    if (home_loading_) return;
     home_loading_ = true;
     const uint32_t round = ++refresh_round_;
     notify_listeners();
@@ -622,6 +624,13 @@ void PlayerProvider::refresh_personalized_feed() {
     Track radio_seed{};
     {
         std::lock_guard<std::mutex> lk(data_mu_);
+        if (!taste_.languages.empty()) {
+            auto choice = taste_.languages.begin();
+            std::advance(choice, (round-1) % taste_.languages.size());
+            add_sig(*choice + " songs");
+        }
+        for (auto it = taste_.events.rbegin(); it != taste_.events.rend() && signals.size()<2; ++it)
+            if (it->points >= 3 && taste_.allows(it->track)) add_sig(it->track.artist);
         // 1. Followed artists (highest affinity — rotate order on each pull!)
         if (!followed_artists_.empty()) {
             for (size_t i = 0; i < followed_artists_.size() && signals.size() < 3; ++i) {
@@ -643,6 +652,10 @@ void PlayerProvider::refresh_personalized_feed() {
         // 4. Pick a rotating Radio Seed from Last Played / Queue / Liked Songs!
         std::vector<Track> seed_pool;
         if (!current_.id.empty()) seed_pool.push_back(current_);
+        for (const auto& t : play_history_) {
+            if (seed_pool.size() >= 4) break;
+            seed_pool.push_back(t);
+        }
         for (const auto& t : liked_tracks_) {
             if (!t.id.empty()) seed_pool.push_back(t);
             if (seed_pool.size() >= 8) break;
@@ -651,6 +664,7 @@ void PlayerProvider::refresh_personalized_feed() {
             if (!t.id.empty()) seed_pool.push_back(t);
             if (seed_pool.size() >= 14) break;
         }
+        std::erase_if(seed_pool, [&](const Track& t){return !taste_.allows(t);});
         if (!seed_pool.empty()) {
             radio_seed = seed_pool[round % seed_pool.size()];
             add_sig(radio_seed.artist);
@@ -806,6 +820,9 @@ void PlayerProvider::sign_out(bool clear_feed) {
         std::lock_guard<std::mutex> lk(data_mu_);
         profile_ = UserProfile{};
         if (clear_feed) {
+            taste_ = Taste{.path=taste_.path};
+            taste_.save();
+            rebuild_history_locked();
             live_tracks_.clear();
             home_cards_.clear();
             search_results_.clear();
@@ -1111,10 +1128,49 @@ std::vector<Track> PlayerProvider::recently_played() const {
     return play_history_;
 }
 
+void PlayerProvider::rebuild_history_locked() {
+    artist_play_counts_.clear();
+    play_history_.clear();
+    total_plays_ = 0;
+    std::unordered_set<std::string> ids;
+    for (auto it=taste_.events.rbegin(); it!=taste_.events.rend(); ++it) {
+        if (it->points <= 0) continue;
+        ++total_plays_;
+        if (!it->track.artist.empty()) ++artist_play_counts_[it->track.artist];
+        if (play_history_.size()<100 && ids.insert(it->track.id).second)
+            play_history_.push_back(it->track);
+    }
+}
+
+Taste PlayerProvider::taste() const {
+    std::lock_guard lk(data_mu_);
+    return taste_;
+}
+
+void PlayerProvider::edit_taste(std::function<void(Taste&)> edit) {
+    bool saved;
+    {
+        std::lock_guard lk(data_mu_);
+        edit(taste_);
+        rebuild_history_locked();
+        saved = taste_.save();
+    }
+    if (!saved) pixelzero::showToast("Preferences only applied for this session",pixelzero::Icons.info);
+    notify_listeners();
+}
+
+std::vector<Track> PlayerProvider::recommendations() const {
+    std::lock_guard lk(data_mu_);
+    return taste_.rank(live_tracks_.empty() ? queue_ : live_tracks_, liked_tracks_,
+                       followed_artists_, playlists_, std::time(nullptr));
+}
+
 void PlayerProvider::clear_play_history() {
     {
         std::lock_guard<std::mutex> lk(data_mu_);
-        play_history_.clear();
+        taste_.events.clear();
+        taste_.save();
+        rebuild_history_locked();
     }
     pixelzero::showToast("Listening history cleared", pixelzero::Icons.trash, pixelzero::Color::from_rgb(0xAEAEB2));
     notify_listeners();
@@ -1234,7 +1290,8 @@ void PlayerProvider::refresh_radio_queue() {
             next_q.push_back(current_);
             std::unordered_set<std::string> seen;
             seen.insert(current_.id);
-            for (const auto& r : recs) {
+            for (const auto& r : taste_.rank(recs, liked_tracks_, followed_artists_, playlists_,
+                                              std::time(nullptr), &current_)) {
                 if (!r.id.empty() && !seen.count(r.id)) {
                     next_q.push_back(r);
                     seen.insert(r.id);
@@ -1255,16 +1312,7 @@ void PlayerProvider::start_playback_for_track(const Track& track, float resume) 
         current_ = track;
         ++radio_generation_;
         pending_seek_ = resume;
-        ++total_plays_;
-        if (!track.id.empty()) {
-            play_history_.erase(
-                std::remove_if(play_history_.begin(), play_history_.end(),
-                               [&](const Track& t) { return t.id == track.id; }),
-                play_history_.end());
-            play_history_.insert(play_history_.begin(), track);
-            if (play_history_.size() > 100) play_history_.resize(100);
-        }
-        if (!track.artist.empty()) ++artist_play_counts_[track.artist];
+        clock_ = {};
         save_queue_db_locked();
     }
 
@@ -1346,11 +1394,12 @@ void PlayerProvider::append_radio_if_low(const Track& seed) {
         if (recs.empty()) return;
         {
             std::lock_guard<std::mutex> lk(data_mu_);
-            if (generation != radio_generation_ || current_.id != seed_id) return;
+            if (!prefs_.auto_queue_recs || generation != radio_generation_ || current_.id != seed_id) return;
             std::unordered_set<std::string> existing;
             for (const auto& q : queue_) existing.insert(q.id);
             existing.insert(current_.id);
-            for (const auto& r : recs) {
+            for (const auto& r : taste_.rank(recs, liked_tracks_, followed_artists_, playlists_,
+                                              std::time(nullptr), &current_)) {
                 if (!r.id.empty() && existing.insert(r.id).second) {
                     queue_.push_back(r);
                 }
@@ -1371,7 +1420,7 @@ void PlayerProvider::play_track(const Track& track) {
         std::unordered_set<std::string> seen;
         seen.insert(track.id);
         for (const auto& t : live_tracks_) {
-            if (!t.id.empty() && !seen.count(t.id) && !track.artist.empty() && t.artist == track.artist) {
+            if (taste_.allows(t) && !seen.count(t.id) && !track.artist.empty() && t.artist == track.artist) {
                 queue_.push_back(t);
                 seen.insert(t.id);
             }
@@ -1533,7 +1582,7 @@ void PlayerProvider::toggle_play_pause() {
     notify_listeners();
 }
 
-void PlayerProvider::next_track() {
+void PlayerProvider::next_track(bool automatic) {
     size_t target_idx = 0;
     bool has_next = false;
     {
@@ -1557,6 +1606,15 @@ void PlayerProvider::next_track() {
         }
     }
     if (has_next) {
+        if (!automatic) {
+            std::lock_guard lk(data_mu_);
+            if (target_idx != queue_index_ && clock_.skipped() && taste_.learn &&
+                pixelzero::AudioPlayer::instance().state().is_playing &&
+                !pixelzero::AudioPlayer::instance().state().is_buffering) {
+                taste_.record(current_, -3, std::time(nullptr));
+                taste_.save();
+            }
+        }
         play_queue_index(target_idx);
     }
 }
@@ -1988,6 +2046,20 @@ bool PlayerProvider::tick(float dt_sec) {
     if (!playing) {
         tick_accum_ = 0.0f;
         return false;
+    }
+    if (audio.is_native_loaded() && !cur_buf && audio.state().is_playing) {
+        std::lock_guard lk(data_mu_);
+        if (taste_.learn && !current_.id.empty() && audio.metadata().id == current_.id) {
+            const int previous = clock_.stage;
+            const int stage = clock_.advance(dt_sec, audio.state().duration_sec, true);
+            if (stage) {
+                if (previous && !taste_.events.empty() && taste_.events.back().track.id == current_.id)
+                    taste_.events.back().points = stage;
+                else taste_.record(current_, stage, std::time(nullptr));
+                taste_.save();
+                if (!previous) rebuild_history_locked();
+            }
+        }
     }
     total_listen_sec_ += dt_sec;
     if (sleep_timer_sec_ > 0.0f) {

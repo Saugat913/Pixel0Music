@@ -350,7 +350,7 @@ void YtmApi::fetch_home_async(
 
             // 2) Organic personalization from user's own searches + regional top music!
             std::vector<std::string> queries;
-            for (size_t i = 0; i < std::min<size_t>(2, searches.size()); ++i) {
+            for (size_t i = 0; i < std::min<size_t>(5, searches.size()); ++i) {
                 queries.push_back(searches[i]);
             }
             if (country == "NP") {

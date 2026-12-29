@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../model/audio_model.hpp"
+#include "../model/taste.hpp"
 #include "../model/lyrics_store.hpp"
 #include "../model/music_db.hpp"
 #include "../model/ytm_api.hpp"
@@ -36,7 +37,10 @@ public:
     void move_queue_item(size_t from_index, size_t to_index);
     void clear_upcoming_queue();
     void toggle_play_pause();
-    void next_track();
+    void next_track(bool automatic = false);
+    Taste taste() const;
+    void edit_taste(std::function<void(Taste&)> edit);
+    std::vector<Track> recommendations() const;
     void prev_track();
     void seek_normalized(float norm);
     void toggle_like(const Track& track);
@@ -139,6 +143,9 @@ public:
     static std::string format_bytes(uint64_t bytes);
 
 private:
+    Taste taste_;
+    ListeningClock clock_;
+    void rebuild_history_locked();
     void start_playback_for_track(const Track& track, float resume = 0.0f);
     void append_radio_if_low(const Track& seed);
     void fetch_lyrics_for_current();

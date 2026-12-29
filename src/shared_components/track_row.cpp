@@ -358,6 +358,26 @@ void open_track_options_sheet(const Track& track) {
                 Navigator::pop();
             }));
 
+        const auto profile = player.taste();
+        auto feedback = [&](const std::string& label, const std::string& subtitle, auto change) {
+            items.push_back(build_sheet_action_row(Icons.music,label,subtitle,kSpotifyGreen,[change](){
+                Provider<PlayerProvider>::of().edit_taste(change);
+                Navigator::pop();
+            }));
+        };
+        feedback(profile.more.contains(track.id) ? "Undo more like this" : "More like this",
+            "Favor this artist in your mix",[track](Taste& t){
+                if (!t.more.erase(track.id)) { t.more.insert(track.id); t.hidden.erase(track.id); }
+            });
+        feedback(profile.hidden.contains(track.id) ? "Allow this song" : "Not interested",
+            "Change recommendations only",[track](Taste& t){
+                if (!t.hidden.erase(track.id)) { t.hidden.insert(track.id); t.more.erase(track.id); }
+            });
+        if (!track.artist.empty()) feedback(profile.blocked.contains(track.artist) ? "Allow artist" : "Hide artist",
+            track.artist,[track](Taste& t){
+                if (!t.blocked.erase(track.artist)) t.blocked.insert(track.artist);
+            });
+
         // 3. Play Next
         items.push_back(build_sheet_action_row(
             Icons.skip_forward,

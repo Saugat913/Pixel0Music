@@ -448,6 +448,28 @@ Widget build_settings_screen() {
     });
     kids.push_back(std::move(profile_card));
 
+    const auto taste = player.taste();
+    std::vector<Widget> controls;
+    controls.push_back(sp_switch_row("learn", Icons.music, "Learn from listening", "Use plays and early skips on this device",
+        taste.learn, [](){ Provider<PlayerProvider>::of().edit_taste([](Taste& t){ t.learn=!t.learn; }); }));
+    for (std::string language : {"nepali","hindi","english","punjabi","korean","japanese"}) {
+        auto name = language;
+        name[0] -= 'a'-'A';
+        controls.push_back(sp_switch_row("lang_"+language, Icons.globe, name, "",
+            taste.languages.contains(language), [language](){
+                Provider<PlayerProvider>::of().edit_taste([language](Taste& t){
+                    if (!t.languages.erase(language)) t.languages.insert(language);
+                });
+            }));
+    }
+    controls.push_back(sp_setting_row(Icons.trash,"Reset recommendations","Clear listening, feedback and language choices","",[](){
+        showDialog({.title="Reset recommendations?",.message="Your liked songs and playlists will stay.",
+            .cancel_label="Cancel",.confirm_label="Reset",.on_confirm=[](){
+                Provider<PlayerProvider>::of().edit_taste([](Taste& t){ t=Taste{.path=t.path}; });
+            }});
+    }));
+    kids.push_back(sp_section("Recommendations   /   Preferred languages",std::move(controls)));
+
     // 3. Playback
     kids.push_back(sp_section("Playback", {
         sp_switch_row("sp_sw_autoplay", Icons.radio, "Autoplay Similar Songs", "Keep music playing with matched radio tracks",
@@ -457,7 +479,7 @@ Widget build_settings_screen() {
     // 4. Content
     const std::string detected_reg = prefs.detected_country.empty() ? "US" : prefs.detected_country;
     kids.push_back(sp_section("Content", {
-        sp_setting_row(Icons.globe, "Region & Language", "Automatically matched to your location", "Auto (" + detected_reg + ")", nullptr),
+        sp_setting_row(Icons.globe, "Region", "Automatically matched to your location", "Auto (" + detected_reg + ")", nullptr),
         sp_switch_row("sp_sw_lyrics", Icons.lyrics, "Synced Lyrics Auto-Scroll", "Keep active lyric line centered during playback",
                       prefs.lyrics_autoscroll, [v = prefs.lyrics_autoscroll]() { Provider<PlayerProvider>::of().set_lyrics_autoscroll(!v); })
     }));
