@@ -33,7 +33,7 @@ class MusicDb {
 public:
     static MusicDb& instance() noexcept;
 
-    bool open(const std::string& db_path);
+    bool open(const std::string& db_path, const std::string& legacy_path = {});
     void close();
     [[nodiscard]] bool is_open() const noexcept { return db_ != nullptr; }
 
@@ -47,7 +47,7 @@ public:
 
     // User Playlists & Playlist-Audio Join Table
     std::vector<UserPlaylist> load_playlists();
-    void save_playlists(const std::vector<UserPlaylist>& playlists);
+    bool save_playlists(const std::vector<UserPlaylist>& playlists);
 
     // Followed Artists
     std::vector<FollowedArtist> load_followed_artists();
@@ -56,7 +56,8 @@ public:
     // Persistent Queue & Playback Resume State
     std::vector<Track> load_queue();
     PersistedPlaybackState load_playback_state();
-    void save_queue_and_state(const std::vector<Track>& queue,
+    bool update_position(const std::string& id, float seconds);
+    bool save_queue_and_state(const std::vector<Track>& queue,
                               const std::string& current_audio_id,
                               size_t queue_index,
                               float position_sec,
@@ -70,12 +71,15 @@ public:
 
     // Portable JSON Backup & Restore for all user_* tables (+ referenced audios)
     std::string export_user_backup_json();
-    bool import_user_backup_json(const std::string& json_str, std::string& summary_out);
+    bool import_user_backup_json(const std::string& json_str, std::string& summary_out,
+                                 bool* queue_replaced = nullptr);
 
 private:
     MusicDb() = default;
     ~MusicDb();
-    void upsert_audio_locked(const Track& track);
+    bool upsert_audio_locked(const Track& track);
+    bool write_playlist_locked(const UserPlaylist& playlist, int64_t timestamp);
+    bool write_queue_locked(const std::vector<Track>& queue, const PersistedPlaybackState& state);
 
     mutable std::mutex mu_;
     sqlite3* db_ = nullptr;

@@ -104,13 +104,18 @@ void open_now_playing_sheet() {
             });
         };
 
+        // Keep the transport and utility row above the fold in short windows.
+        // The title bar is outside the sheet, but included in desktop MediaQuery.
+        const float available = MediaQuery::of().height - (MediaQuery::is_desktop() ? 40.0f : 0.0f);
+        const float stage_height = std::clamp(0.94f * available - 412.0f, 112.0f, 412.0f);
+        const float viewport = stage_height - 68.0f;
         std::vector<Widget> stage_body;
 
         if (*view_mode == 1) {
             // MODE 1: Synced 480ms Cubic-Bezier Mobile Lyrics — constant base size + synchronized GPU scale, fade & center-scroll!
             stage_body.push_back(build_compact_header());
 
-            constexpr float kViewportH = 344.0f;
+            const float kViewportH = viewport;
             constexpr float kGap = 24.0f;
 
             std::vector<Widget> lyric_widgets;
@@ -155,7 +160,7 @@ void open_now_playing_sheet() {
                         .scroll_to_child_lead = 32.0f,
                         .scroll_to_child_center = true,
                         .gap = kGap,
-                        .padding = EdgeInsets{.left = 10.0f, .top = 120.0f, .right = 10.0f, .bottom = 136.0f},
+                        .padding = EdgeInsets{.left = 10.0f, .top = viewport * 0.35f, .right = 10.0f, .bottom = viewport * 0.4f},
                         .children = std::move(lyric_widgets)
                     })
                 }
@@ -300,7 +305,7 @@ void open_now_playing_sheet() {
                                             .width = 28.0f, .height = 28.0f,
                                             .color = Color{255, 255, 255, 16},
                                             .text_color = Color{255, 255, 255, 180},
-                                            .on_tap = [tid = t.id]() { Provider<PlayerProvider>::of().remove_from_queue(tid); }
+                                            .on_tap = [tid = t.id, q_idx]() { Provider<PlayerProvider>::of().remove_from_queue(tid, q_idx); }
                                         })
                                     }
                                 })
@@ -316,7 +321,7 @@ void open_now_playing_sheet() {
             }
 
             stage_body.push_back(Container({
-                .height = 344.0f,
+                .height = viewport,
                 .children = {
                     DraggableList({
                         .key = "now_playing_queue_scroll",
@@ -332,14 +337,16 @@ void open_now_playing_sheet() {
                     })
                 }
             }));
+        } else if (stage_height < 200.0f) {
+            stage_body.push_back(build_compact_header());
         } else {
             // MODE 0: Full-Artwork Now Playing with 300ms EaseInOut Hero morph!
             stage_body.push_back(SizedBox({.height = 6.0f}));
             stage_body.push_back(Center(
                 Hero("now_playing_art", CachedNetworkImage({
                     .url = track.artwork_url,
-                    .width = 296.0f,
-                    .height = 296.0f,
+                    .width = stage_height - 116.0f,
+                    .height = stage_height - 116.0f,
                     .corner_radius = 18.0f,
                     .fallback_start = ambient_bot,
                     .fallback_end = ambient_top,
@@ -381,10 +388,10 @@ void open_now_playing_sheet() {
             }));
         }
 
-        // Fixed-height 412dp Top Stage guarantees Slider, Transport & Utility buttons NEVER jump when toggling Cover / Lyrics / Queue!
+        // Use the same height for cover, lyrics and queue to keep controls aligned.
         std::vector<Widget> main_body;
         main_body.push_back(Container({
-            .height = 412.0f,
+            .height = stage_height,
             .children = {
                 Column({
                     .gap = 12.0f,
@@ -490,7 +497,10 @@ void open_now_playing_sheet() {
                             for (const auto& dev : devices) {
                                 rows.push_back(GestureDetector(
                                     GestureCallbacks{.on_tap = [did = dev.id, dname = dev.name]() {
-                                        AudioPlayer::instance().set_output_device(did);
+                                        if (!AudioPlayer::instance().set_output_device(did)) {
+                                            showToast("Output unavailable", Icons.info);
+                                            return;
+                                        }
                                         Navigator::pop();
                                         showToast("Audio output: " + dname, Icons.radio, Color::from_rgb(0x1ED760));
                                     }},
@@ -682,7 +692,7 @@ void open_now_playing_sheet() {
                                         .children = {
                                             ScrollView({
                                                 .key = "land_lyrics_scroll_" + track.id,
-                                                .scroll_to_child_index = track.lyrics.empty() ? -1 : static_cast<int32_t>(std::min(active_line, track.lyrics.size() - 1)),
+                                                .scroll_to_child_index = (!player.preferences().lyrics_autoscroll || track.lyrics.empty()) ? -1 : static_cast<int32_t>(std::min(active_line, track.lyrics.size() - 1)),
                                                 .scroll_to_child_center = true,
                                                 .gap = 14.0f,
                                                 .padding = EdgeInsets::all(14.0f),

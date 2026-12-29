@@ -3,7 +3,8 @@ project(pixelzero_music LANGUAGES C CXX)
 
 set(PIXELZERO_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(PIXELZERO_BUILD_CLI OFF CACHE BOOL "" FORCE)
-add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../.." "${CMAKE_CURRENT_BINARY_DIR}/pixelzero_sdk")
+set(PIXELZERO_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../.." CACHE PATH "Pixel0 SDK source directory")
+add_subdirectory("${PIXELZERO_SDK_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/pixelzero_sdk")
 
 set(YTMCPP_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/external/ytmcpp/ytmcpp")
 set(SQLITE3_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/external/sqlite3")
@@ -44,3 +45,13 @@ target_include_directories(pixelzero_music PRIVATE
     "${YTMCPP_ROOT}/include"
     "${YTMCPP_ROOT}/third_party"
 )
+
+option(PIXEL0MUSIC_BUILD_TESTS "Build the local library regression test" OFF)
+if(PIXEL0MUSIC_BUILD_TESTS)
+    enable_testing()
+    add_executable(test_music_library test_library.cpp src/model/music_db.cpp "${SQLITE3_ROOT}/sqlite3.c")
+    target_compile_features(test_music_library PRIVATE cxx_std_23)
+    target_link_libraries(test_music_library PRIVATE pixelzero::foundation ${CMAKE_DL_LIBS})
+    target_include_directories(test_music_library PRIVATE "${SQLITE3_ROOT}" "${YTMCPP_ROOT}/third_party")
+    add_test(NAME music_library COMMAND test_music_library)
+endif()

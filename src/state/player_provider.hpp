@@ -98,7 +98,10 @@ public:
     std::string backup_user_data_json();
     bool restore_user_data_json(const std::string& optional_raw_json = "");
     [[nodiscard]] std::string backup_file_path() const;
-    [[nodiscard]] float position_sec() const noexcept { return pixelzero::AudioPlayer::instance().state().position_sec; }
+    [[nodiscard]] float position_sec() const noexcept {
+        const float pending = pending_seek_.load();
+        return pending >= 0.0f ? pending : pixelzero::AudioPlayer::instance().state().position_sec;
+    }
     [[nodiscard]] float duration_sec() const noexcept;
     [[nodiscard]] float progress() const noexcept { return std::clamp(position_sec() / duration_sec(), 0.0f, 1.0f); }
     [[nodiscard]] bool is_liked(const std::string& id) const;
@@ -112,7 +115,7 @@ public:
     [[nodiscard]] float total_listen_minutes() const noexcept { return total_listen_sec_ / 60.0f; }
     [[nodiscard]] std::string top_artist_name() const;
     [[nodiscard]] size_t active_tab() const noexcept { return active_tab_; }
-    void remove_from_queue(const std::string& track_id);
+    void remove_from_queue(const std::string& track_id, size_t index = SIZE_MAX);
     void refresh_radio_queue();
     [[nodiscard]] std::vector<Track> queue() const;
     [[nodiscard]] std::vector<std::pair<size_t, Track>> upcoming_queue() const;
@@ -136,7 +139,7 @@ public:
     static std::string format_bytes(uint64_t bytes);
 
 private:
-    void start_playback_for_track(const Track& track);
+    void start_playback_for_track(const Track& track, float resume = 0.0f);
     void append_radio_if_low(const Track& seed);
     void fetch_lyrics_for_current();
     void load_search_history_locked();
@@ -192,6 +195,9 @@ private:
     bool bootstrapped_ = false;
     bool home_loading_ = false;
     uint32_t refresh_round_ = 0;
+    std::atomic<float> pending_seek_{-1.0f};
+    std::atomic<uint64_t> search_generation_{0};
+    uint64_t radio_generation_ = 0;
     std::atomic<uint64_t> play_gen_{0};
     size_t active_tab_ = 0;
 };

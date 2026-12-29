@@ -28,7 +28,7 @@
 - **Fast, Declarative C++23 UI**: Composable widgets (`ExpressiveApp`, `Provider`, `Scaffold`, `DraggableScrollableSheet`, `DraggableList`, `CachedNetworkImage`, `Slider`) with retained-mode layout, GPU mipmap cover-crop, and spring physics.
 - **Deep Native OS & Hardware Integration**:
   - Real-time audio streaming, fast chunked local caching, and native OS playback controls (Android MediaSession, iOS AVPlayer + Lockscreen Now Playing, Windows Media Foundation + WASAPI).
-  - Live **Audio Output Device Switcher** (speakers, headphones, HDMI monitors) with persistent volume state.
+  - Audio output selection on supported platforms. On macOS use the system output selector.
   - Synchronized line-by-line lyrics with smooth auto-scroll and tap-to-seek.
   - Relational **SQLite3** local library (`pixel0music.db`) for playlists, liked tracks, play history, queue persistence, and JSON backup/restore.
   - Custom macOS-style traffic-light desktop title bar (with hover symbols and native window drag) and native system tray right-click playback and navigation menu.
@@ -72,7 +72,7 @@
       <td align="center" width="50%">
         <img src="screenshots/desktop_audio_output.jpg" alt="Audio Output Device Switcher" width="100%" /><br/>
         <b>Live Audio Output Switcher</b><br/>
-        <sub>Native OS endpoint enumeration and instant switching across speakers, headphones, and HDMI devices.</sub>
+        <sub>Available devices and routing controls depend on the platform.</sub>
       </td>
       <td align="center" width="50%">
         <img src="screenshots/desktop_playlist.jpg" alt="Desktop Playlist Sheet" width="100%" /><br/>
@@ -134,7 +134,7 @@
       <td align="center" width="300">
         <img src="screenshots/android_settings.jpg" alt="Mobile Settings Sheet" width="260" /><br/>
         <b>Settings &amp; Preferences</b><br/>
-        <sub>Full-height draggable modal with persistent playback toggles, audio quality, and region detection.</sub>
+        <sub>Earlier settings preview. Options without playback support are hidden.</sub>
       </td>
       <td align="center" width="300">
         <img src="screenshots/android_notification.jpg" alt="Native OS Media Controls" width="260" /><br/>
@@ -175,7 +175,7 @@ pixelzero build --platform android --release --split-per-abi
 
 ```bash
 # iOS Simulator
-bash scripts/build_ios_sim.sh
+bash ../../scripts/build_ios_sim.sh
 
 # macOS Desktop
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -183,6 +183,22 @@ cmake --build build -j 8
 ```
 
 ---
+
+## Library and restore behavior
+
+On macOS the library moves to `~/Library/Application Support/com.pixelzero.pixel0music`. The first launch copies the previous SQLite library when present and leaves the original intact. An existing destination takes precedence. Back up your library before testing upgrades.
+
+JSON restore merges likes, artists and search history. Matching playlist IDs replace their previous contents. A nonempty queue replaces the current queue and pauses playback. Backups include personal listening data and search queries. Keep them private. Startup no longer imports arbitrary `cookie.json` files from the working directory.
+
+### Local regression test
+
+With the nested checkout above, run the following commands from the app directory. For sibling checkouts, add `-DPIXELZERO_SDK_DIR=../Pixel0` to the configure command.
+
+```bash
+cmake -S . -B build -DPIXEL0MUSIC_BUILD_TESTS=ON
+cmake --build build --target test_music_library
+ctest --test-dir build -R music_library --output-on-failure
+```
 
 ## Contributing & Feedback
 

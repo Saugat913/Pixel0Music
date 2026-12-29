@@ -10,12 +10,71 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <random>
+#include <cmath>
+#include <cstdlib>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include <unordered_map>
 #include <vector>
 
 namespace aeri {
 
 namespace {
+// A playlist name and the current number of playlists can both repeat.
+std::string new_playlist_id(const std::vector<UserPlaylist>& playlists) {
+    std::random_device random;
+    std::string id;
+    do {
+        id = "pl_";
+        for (int i = 0; i < 4; ++i) id += std::to_string(random()) + "_";
+        id.pop_back();
+    } while (std::any_of(playlists.begin(), playlists.end(), [&](const auto& pl) { return pl.id == id; }));
+    return id;
+}
+
+std::string library_root(const std::string& cache) {
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+    if (const auto* home = std::getenv("HOME"); home && *home)
+        return std::string(home) + "/Library/Application Support/com.pixelzero.pixel0music";
+#endif
+    return cache;
+}
+
+// Only advertise supported MP4 containers. A size threshold alone accepts
+// interrupted or empty preallocated downloads.
+bool cached_container(const std::filesystem::path& path) {
+    std::error_code ec;
+    if ((path.extension() != ".m4a" && path.extension() != ".mp4") ||
+        !std::filesystem::is_regular_file(path, ec)) return false;
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec || size < 16384) return false;
+    std::ifstream file(path, std::ios::binary);
+    bool format = false, index = false, media = false;
+    for (uint64_t pos = 0; pos < size; ) {
+        unsigned char header[8]{};
+        file.seekg(static_cast<std::streamoff>(pos));
+        if (!file.read(reinterpret_cast<char*>(header), 8)) return false;
+        uint64_t length = 0;
+        for (int i = 0; i < 4; ++i) length = (length << 8) | header[i];
+        const std::string type(reinterpret_cast<char*>(header + 4), 4);
+        if (length == 0) length = size - pos;
+        if (length == 1) {
+            if (!file.read(reinterpret_cast<char*>(header), 8)) return false;
+            length = 0;
+            for (auto byte : header) length = (length << 8) | byte;
+            if (length < 16) return false;
+        }
+        if (length < 8 || length > size - pos) return false;
+        format |= type == "ftyp";
+        index |= type == "moov" && length > 8;
+        media |= type == "mdat" && length > 8;
+        pos += length;
+    }
+    return format && index && media;
+}
+
 nlohmann::json track_to_json(const Track& t) {
     return {
         {"id", t.id}, {"title", t.title}, {"artist", t.artist},
@@ -103,7 +162,11 @@ void PlayerProvider::load_playlists_locked() {
                         migrated = true;
                         continue;
                     }
-                    if (!pl.id.empty()) playlists_.push_back(std::move(pl));
+                    if (pl.id.empty() || std::any_of(playlists_.begin(), playlists_.end(),
+                        [&](const auto& other) { return other.id == pl.id; })) {
+                        pl.id = new_playlist_id(playlists_);
+                    }
+                    playlists_.push_back(std::move(pl));
                 }
             }
         } catch (...) {}
@@ -112,7 +175,10 @@ void PlayerProvider::load_playlists_locked() {
 }
 
 void PlayerProvider::save_playlists_locked() const {
-    MusicDb::instance().save_playlists(playlists_);
+    if (!MusicDb::instance().save_playlists(playlists_)) {
+        pixelzero::showToast("Playlist changes could not be saved", pixelzero::Icons.info);
+        return;
+    }
     if (playlists_file_.empty()) return;
     try {
         nlohmann::json arr = nlohmann::json::array();
@@ -217,7 +283,7 @@ void PlayerProvider::save_prefs_locked() const {
 void PlayerProvider::save_queue_db_locked() const {
     MusicDb::instance().save_queue_and_state(
         queue_, current_.id, queue_index_,
-        pixelzero::AudioPlayer::instance().state().position_sec,
+        position_sec(),
         shuffle_, repeat_mode_);
 }
 
@@ -354,13 +420,24 @@ void PlayerProvider::bootstrap_live_catalog() {
         }
 
         // 2) Open relational SQLite3 DB (`pixel0music.db`) & restore persisted queue, playback state, likes, playlists, followed artists & search history!
-        MusicDb::instance().open(cdir + "/pixel0music.db");
+        const auto root = library_root(cdir);
+        std::error_code storage_error;
+        std::filesystem::create_directories(root, storage_error);
+        if (storage_error || !MusicDb::instance().open(root + "/pixel0music.db", cdir + "/pixel0music.db")) {
+            bootstrapped_ = false;
+            pixelzero::showToast("Could not open your music library", pixelzero::Icons.info);
+            return;
+        }
+        if (root != cdir) {
+            std::filesystem::copy_file(cdir + "/user_prefs.json", root + "/user_prefs.json",
+                                       std::filesystem::copy_options::skip_existing, storage_error);
+        }
         {
             std::lock_guard<std::mutex> lk(data_mu_);
             history_file_ = cdir + "/search_history.txt";
             playlists_file_ = cdir + "/playlists.json";
             liked_file_ = cdir + "/liked_tracks.json";
-            prefs_file_ = cdir + "/user_prefs.json";
+            prefs_file_ = root + "/user_prefs.json";
             profile_file_ = cdir + "/user_profile.json";
             load_prefs_locked();
             load_profile_locked();
@@ -373,7 +450,8 @@ void PlayerProvider::bootstrap_live_catalog() {
             } else if (std::filesystem::exists(history_file_, mig_ec)) {
                 load_search_history_locked();
                 for (const auto& q : recent_searches_) MusicDb::instance().record_search(q);
-                std::filesystem::remove(history_file_, mig_ec);
+                if (MusicDb::instance().load_search_history().size() == recent_searches_.size() && !recent_searches_.empty())
+                    std::filesystem::remove(history_file_, mig_ec);
             }
 
             auto db_pls = MusicDb::instance().load_playlists();
@@ -382,7 +460,8 @@ void PlayerProvider::bootstrap_live_catalog() {
             } else if (std::filesystem::exists(playlists_file_, mig_ec)) {
                 load_playlists_locked();
                 if (!playlists_.empty()) MusicDb::instance().save_playlists(playlists_);
-                std::filesystem::remove(playlists_file_, mig_ec);
+                if (MusicDb::instance().load_playlists().size() == playlists_.size() && !playlists_.empty())
+                    std::filesystem::remove(playlists_file_, mig_ec);
             }
 
             auto db_liked = MusicDb::instance().load_liked_tracks();
@@ -393,7 +472,8 @@ void PlayerProvider::bootstrap_live_catalog() {
             } else if (std::filesystem::exists(liked_file_, mig_ec)) {
                 load_liked_tracks_locked();
                 for (const auto& t : liked_tracks_) MusicDb::instance().set_liked(t, true);
-                std::filesystem::remove(liked_file_, mig_ec);
+                if (MusicDb::instance().load_liked_tracks().size() == liked_tracks_.size() && !liked_tracks_.empty())
+                    std::filesystem::remove(liked_file_, mig_ec);
             }
 
             followed_artists_ = MusicDb::instance().load_followed_artists();
@@ -409,6 +489,8 @@ void PlayerProvider::bootstrap_live_catalog() {
                 current_ = queue_[queue_index_];
                 shuffle_ = db_ps.shuffle;
                 repeat_mode_ = db_ps.repeat_mode;
+                pending_seek_ = db_ps.current_audio_id == current_.id
+                    ? std::clamp(db_ps.position_sec, 0.0f, current_.duration_sec) : 0.0f;
             }
 
             // First launch: lock in whatever device-power auto-detection picked; thereafter honor user toggle!
@@ -431,7 +513,7 @@ void PlayerProvider::bootstrap_live_catalog() {
             }
         }
 
-        // 3) Load persisted rotating YouTube Music session / cookie.json + fetch real Google Account Name/Avatar/Email!
+        // 3) Load persisted YouTube Music session + fetch real Google Account Name/Avatar/Email!
         if (YtmApi::init_session(cdir)) {
             sync_account_profile_async();
         }
@@ -439,7 +521,7 @@ void PlayerProvider::bootstrap_live_catalog() {
         // 4) Auto-complete onboarding & sync account IMMEDIATELY the instant Google Sign-In closes (no restart needed!)
         pixelzero::CacheManager::instance().set_on_app_resumed([this, cdir]() {
             std::string flag = cdir + "/auth_completed.flag";
-            std::string cpath = cdir + "/cookie.json";
+            std::string cpath = cdir + "/session_cookie.txt";
             std::error_code ec;
             bool has_flag = std::filesystem::exists(flag, ec);
             bool newly_authed = has_flag || (!YtmApi::is_signed_in() && std::filesystem::exists(cpath, ec));
@@ -929,20 +1011,19 @@ void PlayerProvider::fetch_lyrics_for_current() {
 }
 
 void PlayerProvider::search_live_api(const std::string& query) {
+    const auto generation = ++search_generation_;
     record_search_query(query);
     notify_listeners();
-    YtmApi::search_async(query, [this](std::vector<Track> tracks) {
-        if (!tracks.empty()) {
-            {
-                std::lock_guard<std::mutex> lk(data_mu_);
-                search_results_ = tracks;
-                search_pool_version_.fetch_add(1, std::memory_order_release);
-            }
-            for (size_t i = 0; i < std::min<size_t>(8, tracks.size()); ++i) {
-                if (!tracks[i].artwork_url.empty()) {
-                    pixelzero::CacheManager::instance().get_or_fetch(tracks[i].artwork_url);
-                }
-            }
+    YtmApi::search_async(query, [this, generation](std::vector<Track> tracks) {
+        {
+            std::lock_guard<std::mutex> lk(data_mu_);
+            if (generation != search_generation_) return;
+            search_results_ = tracks;
+            ++search_pool_version_;
+        }
+        for (size_t i = 0; i < std::min<size_t>(8, tracks.size()); ++i) {
+            if (!tracks[i].artwork_url.empty())
+                pixelzero::CacheManager::instance().get_or_fetch(tracks[i].artwork_url);
         }
         notify_listeners();
     });
@@ -980,7 +1061,7 @@ void PlayerProvider::refresh_download_cache_locked() const {
             for (const auto& ent : std::filesystem::directory_iterator(audio_dir, ec)) {
                 if (!ent.is_regular_file(ec)) continue;
                 auto p = ent.path();
-                if (p.extension() != ".m4a") continue;
+                if (!cached_container(p)) continue;
                 uint64_t fsz = ent.file_size(ec);
                 if (!ec && fsz >= 16384) {
                     downloaded_ids_cache_.insert(p.stem().string());
@@ -1113,32 +1194,42 @@ std::vector<std::string> PlayerProvider::recent_searches() const {
     return recent_searches_;
 }
 
-void PlayerProvider::remove_from_queue(const std::string& track_id) {
+void PlayerProvider::remove_from_queue(const std::string& track_id, size_t index) {
     {
         std::lock_guard<std::mutex> lk(data_mu_);
-        queue_.erase(std::remove_if(queue_.begin(), queue_.end(),
-            [&](const Track& t) { return t.id == track_id && t.id != current_.id; }), queue_.end());
-        if (queue_index_ >= queue_.size() && !queue_.empty()) queue_index_ = 0;
+        if (index == SIZE_MAX) {
+            for (size_t i = 0; i < queue_.size(); ++i) {
+                if (i != queue_index_ && queue_[i].id == track_id) { index = i; break; }
+            }
+        }
+        if (index >= queue_.size() || index == queue_index_ || queue_[index].id != track_id) return;
+        queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(index));
+        if (index < queue_index_) --queue_index_;
+        ++radio_generation_;
+        save_queue_db_locked();
     }
     notify_listeners();
 }
 
 void PlayerProvider::refresh_radio_queue() {
     Track cur;
+    uint64_t generation;
     {
         std::lock_guard<std::mutex> lk(data_mu_);
         cur = current_;
         queue_.clear();
         if (!cur.id.empty()) queue_.push_back(cur);
         queue_index_ = 0;
+        generation = ++radio_generation_;
+        save_queue_db_locked();
     }
     notify_listeners();
     if (cur.id.empty()) return;
-    YtmApi::fetch_radio_async(cur.id, cur.title, cur.artist, [this, seed_id = cur.id](std::vector<Track> recs) {
+    YtmApi::fetch_radio_async(cur.id, cur.title, cur.artist, [this, generation, seed_id = cur.id](std::vector<Track> recs) {
         if (recs.empty()) return;
         {
             std::lock_guard<std::mutex> lk(data_mu_);
-            if (current_.id != seed_id) return;
+            if (generation != radio_generation_ || current_.id != seed_id) return;
             std::vector<Track> next_q;
             next_q.push_back(current_);
             std::unordered_set<std::string> seen;
@@ -1151,16 +1242,19 @@ void PlayerProvider::refresh_radio_queue() {
             }
             queue_ = std::move(next_q);
             queue_index_ = 0;
+            save_queue_db_locked();
         }
         notify_listeners();
     });
 }
 
-void PlayerProvider::start_playback_for_track(const Track& track) {
+void PlayerProvider::start_playback_for_track(const Track& track, float resume) {
     const uint64_t my_play_gen = ++play_gen_;
     {
         std::lock_guard<std::mutex> lk(data_mu_);
         current_ = track;
+        ++radio_generation_;
+        pending_seek_ = resume;
         ++total_plays_;
         if (!track.id.empty()) {
             play_history_.erase(
@@ -1174,6 +1268,7 @@ void PlayerProvider::start_playback_for_track(const Track& track) {
         save_queue_db_locked();
     }
 
+    if (resume <= 0.0f) pending_seek_ = -1.0f;
     pixelzero::MediaMetadata meta{
         .id = track.id,
         .title = track.title,
@@ -1189,8 +1284,7 @@ void PlayerProvider::start_playback_for_track(const Track& track) {
     if (!cdir.empty() && !track.id.empty()) {
         for (const char* ext : {".m4a", ".mp4"}) {
             std::string cand = cdir + "/audio/" + track.id + ext;
-            std::error_code ec;
-            if (std::filesystem::exists(cand, ec) && std::filesystem::file_size(cand, ec) >= 16384) {
+            if (cached_container(cand)) {
                 local_audio = cand;
                 already_cached = true;
                 break;
@@ -1201,10 +1295,10 @@ void PlayerProvider::start_playback_for_track(const Track& track) {
     if (already_cached) {
         pixelzero::AudioPlayer::instance().load_and_play(local_audio, meta);
     } else if (!track.stream_url.empty()) {
-        pixelzero::showToast("Hang on, audio is being cached!", pixelzero::Icons.music, pixelzero::Color::from_rgb(0x1ED760), true, 2.2f);
+        pixelzero::showToast("Buffering…", pixelzero::Icons.music, pixelzero::Color::from_rgb(0x1ED760), true, 2.2f);
         pixelzero::AudioPlayer::instance().load_and_play(track.stream_url, meta);
     } else if (!track.id.empty()) {
-        pixelzero::showToast("Hang on, audio is being cached!", pixelzero::Icons.music, pixelzero::Color::from_rgb(0x1ED760), true, 2.2f);
+        pixelzero::showToast("Buffering…", pixelzero::Icons.music, pixelzero::Color::from_rgb(0x1ED760), true, 2.2f);
         pixelzero::AudioPlayer::instance().prepare_buffering(meta);
         std::string vid = track.id;
         YtmApi::resolve_stream_url_async(
@@ -1236,9 +1330,11 @@ void PlayerProvider::start_playback_for_track(const Track& track) {
 }
 
 void PlayerProvider::append_radio_if_low(const Track& seed) {
+    uint64_t generation;
     bool should_fetch = false;
     {
         std::lock_guard<std::mutex> lk(data_mu_);
+        generation = radio_generation_;
         if (prefs_.auto_queue_recs && (queue_.empty() || queue_index_ + 3 >= queue_.size())) {
             should_fetch = true;
         }
@@ -1246,11 +1342,11 @@ void PlayerProvider::append_radio_if_low(const Track& seed) {
     if (!should_fetch || (seed.id.empty() && seed.artist.empty())) return;
 
     std::string seed_id = seed.id;
-    YtmApi::fetch_radio_async(seed_id, seed.title, seed.artist, [this, seed_id](std::vector<Track> recs) {
+    YtmApi::fetch_radio_async(seed_id, seed.title, seed.artist, [this, seed_id, generation](std::vector<Track> recs) {
         if (recs.empty()) return;
         {
             std::lock_guard<std::mutex> lk(data_mu_);
-            if (current_.id != seed_id) return;
+            if (generation != radio_generation_ || current_.id != seed_id) return;
             std::unordered_set<std::string> existing;
             for (const auto& q : queue_) existing.insert(q.id);
             existing.insert(current_.id);
@@ -1259,6 +1355,7 @@ void PlayerProvider::append_radio_if_low(const Track& seed) {
                     queue_.push_back(r);
                 }
             }
+            save_queue_db_locked();
         }
         notify_listeners();
     });
@@ -1411,6 +1508,7 @@ void PlayerProvider::clear_upcoming_queue() {
         if (queue_index_ + 1 < queue_.size()) {
             queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(queue_index_ + 1), queue_.end());
         }
+        ++radio_generation_;
         save_queue_db_locked();
     }
     pixelzero::showToast("Up Next cleared", pixelzero::Icons.trash, pixelzero::Color::from_rgb(0xAEAEB2));
@@ -1424,19 +1522,14 @@ void PlayerProvider::toggle_play_pause() {
     // Always re-load & hook native audio stream if track differs OR if native MediaPlayer
     // was torn down on previous app close / cold restore!
     if (ap.metadata().id != cur.id || !ap.is_native_loaded()) {
-        float resume_sec = ap.state().position_sec;
-        start_playback_for_track(cur);
-        if (resume_sec > 2.0f && resume_sec < std::max(10.0f, cur.duration_sec - 5.0f)) {
-            pixelzero::Compute::run([resume_sec]() {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1100));
-                if (pixelzero::AudioPlayer::instance().is_native_loaded()) {
-                    pixelzero::AudioPlayer::instance().seek(resume_sec);
-                }
-            });
-        }
+        start_playback_for_track(cur, position_sec());
         return;
     }
     ap.toggle_play_pause();
+    {
+        std::lock_guard<std::mutex> lk(data_mu_);
+        save_queue_db_locked();
+    }
     notify_listeners();
 }
 
@@ -1496,7 +1589,14 @@ void PlayerProvider::prev_track() {
 }
 
 void PlayerProvider::seek_normalized(float norm) {
-    pixelzero::AudioPlayer::instance().seek(std::clamp(norm, 0.0f, 1.0f) * duration_sec());
+    auto& audio = pixelzero::AudioPlayer::instance();
+    const float target = std::clamp(norm, 0.0f, 1.0f) * duration_sec();
+    if (!audio.is_native_loaded() || is_buffering()) pending_seek_ = target;
+    else {
+        pending_seek_ = -1.0f;
+        audio.seek(target);
+    }
+    MusicDb::instance().update_position(current_track().id, target);
     notify_listeners();
 }
 
@@ -1552,7 +1652,7 @@ void PlayerProvider::create_playlist(const std::string& name) {
 
     {
         std::lock_guard<std::mutex> lk(data_mu_);
-        std::string pid = "pl_" + std::to_string(std::hash<std::string>{}(clean + std::to_string(playlists_.size())));
+        std::string pid = new_playlist_id(playlists_);
         playlists_.insert(playlists_.begin(), UserPlaylist{.id = std::move(pid), .name = clean, .tracks = {}});
         save_playlists_locked();
     }
@@ -1621,8 +1721,7 @@ std::string PlayerProvider::create_playlist_with_tracks(const std::string& name,
     std::string pid;
     {
         std::lock_guard<std::mutex> lk(data_mu_);
-        auto now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
-        pid = "pl_" + std::to_string(std::hash<std::string>{}(clean + std::to_string(now_ns)));
+        pid = new_playlist_id(playlists_);
         std::vector<Track> dedup;
         std::unordered_set<std::string> seen;
         for (const auto& t : tracks) {
@@ -1664,8 +1763,7 @@ void PlayerProvider::duplicate_playlist(const std::string& playlist_id) {
         for (const auto& pl : playlists_) {
             if (pl.id == playlist_id) {
                 copy_name = pl.name + " (Copy)";
-                auto now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
-                std::string pid = "pl_" + std::to_string(std::hash<std::string>{}(copy_name + std::to_string(now_ns)));
+                std::string pid = new_playlist_id(playlists_);
                 playlists_.insert(playlists_.begin(), UserPlaylist{.id = std::move(pid), .name = copy_name, .tracks = pl.tracks});
                 save_playlists_locked();
                 break;
@@ -1828,13 +1926,17 @@ bool PlayerProvider::playlist_contains_track(const std::string& playlist_id, con
 }
 
 void PlayerProvider::toggle_shuffle() {
-    shuffle_ = !shuffle_;
+    { std::lock_guard<std::mutex> lk(data_mu_); shuffle_ = !shuffle_; save_queue_db_locked(); }
     notify_listeners();
 }
 
 void PlayerProvider::toggle_repeat() {
-    repeat_mode_ = (repeat_mode_ + 1) % 3;
-    repeat_ = (repeat_mode_ > 0);
+    {
+        std::lock_guard<std::mutex> lk(data_mu_);
+        repeat_mode_ = (repeat_mode_ + 1) % 3;
+        repeat_ = (repeat_mode_ > 0);
+        save_queue_db_locked();
+    }
     const char* msg = (repeat_mode_ == 0) ? "Repeat Off" : (repeat_mode_ == 1 ? "Repeat All" : "Repeat One");
     pixelzero::showToast(msg, pixelzero::Icons.repeat, repeat_ ? pixelzero::Color::from_rgb(0xFA2D48) : pixelzero::Color::from_rgb(0x8E8E93));
     notify_listeners();
@@ -1875,7 +1977,14 @@ bool PlayerProvider::tick(float dt_sec) {
     }
     was_buffering_ = cur_buf;
 
-    bool playing = pixelzero::AudioPlayer::instance().tick(dt_sec);
+    auto& audio = pixelzero::AudioPlayer::instance();
+    // Consume the saved offset once the matching stream reports playback.
+    if (pending_seek_ >= 0.0f && audio.is_native_loaded() && audio.state().is_playing &&
+        !cur_buf && audio.metadata().id == current_track().id) {
+        const float target = pending_seek_.exchange(-1.0f);
+        if (target > 0.0f) audio.seek(target);
+    }
+    bool playing = audio.tick(dt_sec);
     if (!playing) {
         tick_accum_ = 0.0f;
         return false;
@@ -1888,16 +1997,14 @@ bool PlayerProvider::tick(float dt_sec) {
             pixelzero::showToast("Sleep timer paused playback", pixelzero::Icons.moon, pixelzero::Color::from_rgb(0x5E5CE6));
         }
     }
-    // 100x steady-state optimization: keep audio clock advancing smoothly, only wake full UI
-    // rebuild when active lyric line changes or every ~125ms (8Hz) while animations stay 60Hz!
     tick_accum_ += dt_sec;
-    size_t cur_lrc = active_lyric_index();
-    if (cur_lrc != last_notified_lyric_ || tick_accum_ >= 0.125f) {
-        last_notified_lyric_ = cur_lrc;
-        tick_accum_ = 0.0f;
+    const size_t line = active_lyric_index();
+    if (tick_accum_ >= 0.125f || line != last_notified_lyric_) {
+        last_notified_lyric_ = line;
+        tick_accum_ = std::fmod(tick_accum_, 0.125f);
         return true;
     }
-    return true;
+    return false;
 }
 
 size_t PlayerProvider::active_lyric_index() const noexcept {
@@ -1932,11 +2039,15 @@ std::string PlayerProvider::format_bytes(uint64_t bytes) {
 }
 
 std::string PlayerProvider::backup_file_path() const {
-    return pixelzero::CacheManager::instance().cache_dir() + "/pixel0music_backup.json";
+    return library_root(pixelzero::CacheManager::instance().cache_dir()) + "/pixel0music_backup.json";
 }
 
 std::string PlayerProvider::backup_user_data_json() {
     std::string json_str = MusicDb::instance().export_user_backup_json();
+    if (json_str.empty()) {
+        pixelzero::showToast("Backup unavailable", pixelzero::Icons.info);
+        return {};
+    }
     // Always launch the native OS File Picker (Android SAF Save-As / iOS Files) so the user chooses where to save!
     if (pixelzero::CacheManager::instance().launch_backup_export(json_str, [](bool ok) {
         if (ok) {
@@ -1947,10 +2058,16 @@ std::string PlayerProvider::backup_user_data_json() {
     })) {
         return "picker";
     }
-    std::string primary = backup_file_path();
-    {
-        std::ofstream out(primary, std::ios::binary | std::ios::trunc);
-        if (out) out << json_str;
+    const std::string primary = backup_file_path();
+    const std::string tmp = primary + ".tmp";
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    out << json_str;
+    out.close();
+    std::error_code ec;
+    if (out) std::filesystem::rename(tmp, primary, ec);
+    if (!out || ec) {
+        pixelzero::showToast("Backup could not be saved", pixelzero::Icons.info);
+        return {};
     }
     pixelzero::showToast("Backup saved (" + std::to_string(json_str.size() / 1024 + 1) + " KB)", pixelzero::Icons.check, pixelzero::Color::from_rgb(0x1ED760));
     return primary;
@@ -1974,11 +2091,16 @@ bool PlayerProvider::restore_user_data_json(const std::string& optional_raw_json
         return false;
     }
     std::string summary;
-    if (!MusicDb::instance().import_user_backup_json(payload, summary)) {
+    bool replace_queue = false;
+    if (!MusicDb::instance().import_user_backup_json(payload, summary, &replace_queue)) {
         pixelzero::showToast(summary, pixelzero::Icons.info, pixelzero::Color::from_rgb(0xFF453A));
         return false;
     }
-    // Reload all user_* tables from SQLite into live app state!
+    // Only a non-empty imported queue replaces the current playback session.
+    if (replace_queue) {
+        ++play_gen_;
+        pixelzero::AudioPlayer::instance().stop_and_clear_session();
+    }
     {
         std::lock_guard<std::mutex> lk(data_mu_);
         liked_tracks_ = MusicDb::instance().load_liked_tracks();
@@ -1989,11 +2111,13 @@ bool PlayerProvider::restore_user_data_json(const std::string& optional_raw_json
         followed_artist_names_.clear();
         for (const auto& fa : followed_artists_) followed_artist_names_.insert(fa.name);
         auto q = MusicDb::instance().load_queue();
-        if (!q.empty()) {
+        if (replace_queue && !q.empty()) {
+            ++radio_generation_;
             queue_ = std::move(q);
             auto ps = MusicDb::instance().load_playback_state();
             queue_index_ = std::min(ps.queue_index, queue_.size() - 1);
             current_ = queue_[queue_index_];
+            pending_seek_ = std::clamp(ps.position_sec, 0.0f, current_.duration_sec);
             shuffle_ = ps.shuffle;
             repeat_mode_ = ps.repeat_mode;
             repeat_ = (repeat_mode_ > 0);
