@@ -35,7 +35,7 @@ struct SearchResult {
 // Real YouTube Music InnerTube Web Client API backed by `ytmcpp` + persistent rotating cookie session!
 class YtmApi {
 public:
-    // Loads persisted rotated session OR imports cookie.json (from cache_dir or /data/local/tmp/cookie.json)
+    // Loads the app-managed session when available.
     static bool init_session(const std::string& cache_dir);
     static void clear_session();
     static bool is_signed_in() noexcept;

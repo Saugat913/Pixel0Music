@@ -221,13 +221,11 @@ bool YtmApi::init_session(const std::string& cache_dir) {
     std::lock_guard<std::mutex> lk(g_ytm_mu);
     g_session_file = cache_dir.empty() ? "" : (cache_dir + "/session_cookie.txt");
 
-    // Search order: persisted rotated session -> private cookie.json -> dev/emulator push path
+    // Only a session created by the app may restore a signed-in session.
     std::vector<std::string> candidates;
     if (!cache_dir.empty()) {
         candidates.push_back(cache_dir + "/session_cookie.txt");
-        candidates.push_back(cache_dir + "/cookie.json");
     }
-    candidates.push_back("/data/local/tmp/cookie.json");
 
     for (const auto& path : candidates) {
         std::string hdr = parse_cookie_from_file(path);
@@ -243,7 +241,7 @@ bool YtmApi::init_session(const std::string& cache_dir) {
             return true;
         }
     }
-    YTM_LOGI("YTM running unauthenticated (no cookie.json found in cache or /data/local/tmp)");
+    YTM_LOGI("YTM running unauthenticated");
     return false;
 }
 

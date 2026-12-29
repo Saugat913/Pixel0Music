@@ -4,12 +4,96 @@
 #include <sqlite3.h>
 
 #include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <memory>
+#include <random>
+#include <stdexcept>
 #include <cstdint>
 #include <unordered_map>
 
 namespace aeri {
 
 namespace {
+
+// All writes in a restore share one connection and one transaction. Never
+// continue after a failed prepare, bind or step, including constraint errors.
+int bind_value(sqlite3_stmt* st, int i, const std::string& value) {
+    return sqlite3_bind_text(st, i, value.data(), static_cast<int>(value.size()), SQLITE_TRANSIENT);
+}
+int bind_value(sqlite3_stmt* st, int i, int64_t value) { return sqlite3_bind_int64(st, i, value); }
+int bind_value(sqlite3_stmt* st, int i, double value) { return sqlite3_bind_double(st, i, value); }
+
+template<class... Args>
+bool execute(sqlite3* db, const char* sql, const Args&... args) {
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return false;
+    [[maybe_unused]] int i = 1;
+    bool ok = ((bind_value(st, i++, args) == SQLITE_OK) && ...) && sqlite3_step(st) == SQLITE_DONE;
+    return sqlite3_finalize(st) == SQLITE_OK && ok;
+}
+
+class Transaction {
+public:
+    explicit Transaction(sqlite3* db) : db_(db), active_(db && execute(db, "BEGIN IMMEDIATE")) {}
+    Transaction(const Transaction&) = delete;
+    Transaction& operator=(const Transaction&) = delete;
+    ~Transaction() { if (active_) sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr); }
+    explicit operator bool() const { return active_; }
+    bool commit() {
+        if (!active_ || !execute(db_, "COMMIT")) return false;
+        active_ = false;
+        return true;
+    }
+private:
+    sqlite3* db_;
+    bool active_;
+};
+
+// Copy a consistent snapshot (including committed WAL pages) before opening
+// the new library. Never delete the original or replace an existing database.
+bool migrate_library(const std::string& old_path, const std::string& path) {
+    namespace fs = std::filesystem;
+    if (old_path.empty() || path == old_path || path == ":memory:") return true;
+    std::error_code ec;
+    if (fs::exists(path, ec)) return true;
+    if (ec || !fs::exists(old_path, ec)) return !ec;
+    // Isolate the staging database and its WAL files, even after an interrupted copy.
+    const auto staging = path + ".migrating-" + std::to_string(std::random_device{}());
+    if (!fs::create_directory(staging, ec)) return false;
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() { std::error_code ignored; fs::remove_all(dir, ignored); }
+    } cleanup{staging};
+    const auto tmp = (cleanup.dir / "snapshot.db").string();
+    using Db = std::unique_ptr<sqlite3, decltype(&sqlite3_close)>;
+    sqlite3* raw = nullptr;
+    int rc = sqlite3_open_v2(old_path.c_str(), &raw, SQLITE_OPEN_READONLY, nullptr);
+    Db source(raw, sqlite3_close);
+    if (rc != SQLITE_OK) return false;
+    {
+        rc = sqlite3_open(tmp.c_str(), &raw);
+        Db target(raw, sqlite3_close);
+        if (rc != SQLITE_OK) return false;
+        auto* backup = sqlite3_backup_init(target.get(), "main", source.get(), "main");
+        if (!backup) return false;
+        rc = sqlite3_backup_step(backup, -1);
+        if (sqlite3_backup_finish(backup) != SQLITE_OK || rc != SQLITE_DONE) return false;
+    }
+    rc = sqlite3_open_v2(tmp.c_str(), &raw, SQLITE_OPEN_READONLY, nullptr);
+    Db check(raw, sqlite3_close);
+    if (rc != SQLITE_OK) return false;
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(raw, "PRAGMA quick_check", -1, &st, nullptr) != SQLITE_OK) return false;
+    bool valid = sqlite3_step(st) == SQLITE_ROW && sqlite3_column_text(st, 0) &&
+                 std::string(reinterpret_cast<const char*>(sqlite3_column_text(st, 0))) == "ok";
+    sqlite3_finalize(st);
+    check.reset();
+    if (!valid) return false;
+    fs::create_hard_link(tmp, path, ec);
+    if (ec) return false;
+    return true;
+}
 
 int64_t now_epoch() {
     return std::chrono::duration_cast<std::chrono::seconds>(
@@ -58,9 +142,10 @@ MusicDb::~MusicDb() {
     close();
 }
 
-bool MusicDb::open(const std::string& db_path) {
+bool MusicDb::open(const std::string& db_path, const std::string& legacy_path) {
     std::lock_guard<std::mutex> lk(mu_);
     if (db_) return true;
+    if (!migrate_library(legacy_path, db_path)) return false;
     if (sqlite3_open(db_path.c_str(), &db_) != SQLITE_OK) {
         if (db_) { sqlite3_close(db_); db_ = nullptr; }
         return false;
@@ -145,8 +230,8 @@ void MusicDb::close() {
     }
 }
 
-void MusicDb::upsert_audio_locked(const Track& track) {
-    if (!db_ || track.id.empty()) return;
+bool MusicDb::upsert_audio_locked(const Track& track) {
+    if (!db_ || track.id.empty()) return false;
     static constexpr const char* kSql =
         "INSERT INTO audios (id, title, artist, album, artwork_url, duration_sec, accent_a, accent_b, updated_at) "
         "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) "
@@ -155,20 +240,9 @@ void MusicDb::upsert_audio_locked(const Track& track) {
         "artwork_url=CASE WHEN excluded.artwork_url != '' THEN excluded.artwork_url ELSE audios.artwork_url END, "
         "duration_sec=CASE WHEN excluded.duration_sec > 1.0 THEN excluded.duration_sec ELSE audios.duration_sec END, "
         "accent_a=excluded.accent_a, accent_b=excluded.accent_b, updated_at=excluded.updated_at;";
-    sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(db_, kSql, -1, &st, nullptr) == SQLITE_OK) {
-        sqlite3_bind_text(st, 1, track.id.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(st, 2, track.title.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(st, 3, track.artist.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(st, 4, track.album.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(st, 5, track.artwork_url.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_double(st, 6, track.duration_sec);
-        sqlite3_bind_int64(st, 7, static_cast<int64_t>(pack_color(track.accent_a)));
-        sqlite3_bind_int64(st, 8, static_cast<int64_t>(pack_color(track.accent_b)));
-        sqlite3_bind_int64(st, 9, now_epoch());
-        sqlite3_step(st);
-        sqlite3_finalize(st);
-    }
+    return execute(db_, kSql, track.id, track.title, track.artist, track.album, track.artwork_url,
+                   double(track.duration_sec), int64_t(pack_color(track.accent_a)),
+                   int64_t(pack_color(track.accent_b)), now_epoch());
 }
 
 void MusicDb::upsert_audio(const Track& track) {
@@ -260,46 +334,31 @@ std::vector<UserPlaylist> MusicDb::load_playlists() {
     return out;
 }
 
-void MusicDb::save_playlists(const std::vector<UserPlaylist>& playlists) {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (!db_) return;
-    sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
-    sqlite3_exec(db_, "DELETE FROM user_playlist_audios;", nullptr, nullptr, nullptr);
-    sqlite3_exec(db_, "DELETE FROM user_playlists;", nullptr, nullptr, nullptr);
-
-    int64_t ts = now_epoch();
-    sqlite3_stmt* pl_st = nullptr;
-    sqlite3_stmt* pa_st = nullptr;
-    sqlite3_prepare_v2(db_, "INSERT INTO user_playlists (id, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?4);", -1, &pl_st, nullptr);
-    sqlite3_prepare_v2(db_, "INSERT OR IGNORE INTO user_playlist_audios (playlist_id, audio_id, position) VALUES (?1, ?2, ?3);", -1, &pa_st, nullptr);
-
-    for (size_t pi = 0; pi < playlists.size(); ++pi) {
-        const auto& pl = playlists[pi];
-        if (pl.id.empty()) continue;
-        if (pl_st) {
-            sqlite3_reset(pl_st);
-            sqlite3_bind_text(pl_st, 1, pl.id.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_bind_text(pl_st, 2, pl.name.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_bind_int64(pl_st, 3, ts - static_cast<int64_t>(pi));
-            sqlite3_bind_int64(pl_st, 4, ts - static_cast<int64_t>(pi));
-            sqlite3_step(pl_st);
-        }
-        for (size_t ti = 0; ti < pl.tracks.size(); ++ti) {
-            const auto& t = pl.tracks[ti];
-            if (t.id.empty()) continue;
-            upsert_audio_locked(t);
-            if (pa_st) {
-                sqlite3_reset(pa_st);
-                sqlite3_bind_text(pa_st, 1, pl.id.c_str(), -1, SQLITE_TRANSIENT);
-                sqlite3_bind_text(pa_st, 2, t.id.c_str(), -1, SQLITE_TRANSIENT);
-                sqlite3_bind_int64(pa_st, 3, static_cast<int64_t>(ti));
-                sqlite3_step(pa_st);
-            }
-        }
+bool MusicDb::write_playlist_locked(const UserPlaylist& pl, int64_t timestamp) {
+    if (pl.id.empty() || pl.name.empty() ||
+        !execute(db_, "INSERT INTO user_playlists(id,name,created_at,updated_at) VALUES(?,?,?,?)",
+                 pl.id, pl.name, timestamp, timestamp)) return false;
+    // The join table stores one row per audio ID. Keep its first occurrence.
+    std::unordered_set<std::string> seen;
+    for (size_t i = 0; i < pl.tracks.size(); ++i) {
+        const auto& track = pl.tracks[i];
+        if (!seen.insert(track.id).second) continue;
+        if (!upsert_audio_locked(track) ||
+            !execute(db_, "INSERT INTO user_playlist_audios(playlist_id,audio_id,position) VALUES(?,?,?)",
+                     pl.id, track.id, int64_t(i))) return false;
     }
-    if (pl_st) sqlite3_finalize(pl_st);
-    if (pa_st) sqlite3_finalize(pa_st);
-    sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr);
+    return true;
+}
+
+bool MusicDb::save_playlists(const std::vector<UserPlaylist>& playlists) {
+    std::lock_guard<std::mutex> lk(mu_);
+    Transaction tx(db_);
+    if (!tx || !execute(db_, "DELETE FROM user_playlists")) return false;
+    auto ts = now_epoch();
+    for (const auto& pl : playlists) {
+        if (!write_playlist_locked(pl, ts--)) return false;
+    }
+    return tx.commit();
 }
 
 std::vector<FollowedArtist> MusicDb::load_followed_artists() {
@@ -375,44 +434,32 @@ PersistedPlaybackState MusicDb::load_playback_state() {
     return st_out;
 }
 
-void MusicDb::save_queue_and_state(const std::vector<Track>& queue,
-                                   const std::string& current_audio_id,
-                                   size_t queue_index,
-                                   float position_sec,
-                                   bool shuffle,
-                                   int repeat_mode) {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (!db_) return;
-    sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
-    sqlite3_exec(db_, "DELETE FROM user_queue;", nullptr, nullptr, nullptr);
-
-    sqlite3_stmt* q_st = nullptr;
-    sqlite3_prepare_v2(db_, "INSERT INTO user_queue (position, audio_id) VALUES (?1, ?2);", -1, &q_st, nullptr);
+bool MusicDb::write_queue_locked(const std::vector<Track>& queue, const PersistedPlaybackState& ps) {
+    if (!execute(db_, "DELETE FROM user_queue")) return false;
     for (size_t i = 0; i < queue.size(); ++i) {
-        if (queue[i].id.empty()) continue;
-        upsert_audio_locked(queue[i]);
-        if (q_st) {
-            sqlite3_reset(q_st);
-            sqlite3_bind_int64(q_st, 1, static_cast<int64_t>(i));
-            sqlite3_bind_text(q_st, 2, queue[i].id.c_str(), -1, SQLITE_TRANSIENT);
-            sqlite3_step(q_st);
-        }
+        if (!upsert_audio_locked(queue[i]) ||
+            !execute(db_, "INSERT INTO user_queue(position,audio_id) VALUES(?,?)",
+                     int64_t(i), queue[i].id)) return false;
     }
-    if (q_st) sqlite3_finalize(q_st);
+    return execute(db_, "INSERT OR REPLACE INTO user_playback_state "
+                        "(id,current_audio_id,queue_index,position_sec,shuffle,repeat_mode) VALUES(1,?,?,?,?,?)",
+                   ps.current_audio_id, int64_t(ps.queue_index), double(ps.position_sec),
+                   int64_t(ps.shuffle), int64_t(ps.repeat_mode));
+}
 
-    sqlite3_stmt* p_st = nullptr;
-    if (sqlite3_prepare_v2(db_,
-        "INSERT OR REPLACE INTO user_playback_state (id, current_audio_id, queue_index, position_sec, shuffle, repeat_mode) "
-        "VALUES (1, ?1, ?2, ?3, ?4, ?5);", -1, &p_st, nullptr) == SQLITE_OK) {
-        sqlite3_bind_text(p_st, 1, current_audio_id.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int64(p_st, 2, static_cast<int64_t>(queue_index));
-        sqlite3_bind_double(p_st, 3, position_sec);
-        sqlite3_bind_int(p_st, 4, shuffle ? 1 : 0);
-        sqlite3_bind_int(p_st, 5, repeat_mode);
-        sqlite3_step(p_st);
-        sqlite3_finalize(p_st);
-    }
-    sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr);
+bool MusicDb::update_position(const std::string& id, float seconds) {
+    std::lock_guard<std::mutex> lk(mu_);
+    return db_ && execute(db_, "UPDATE user_playback_state SET position_sec=? WHERE id=1 AND current_audio_id=?",
+                          double(seconds), id) && sqlite3_changes(db_) == 1;
+}
+
+bool MusicDb::save_queue_and_state(const std::vector<Track>& queue,
+                                   const std::string& current_audio_id,
+                                   size_t queue_index, float position_sec, bool shuffle, int repeat_mode) {
+    std::lock_guard<std::mutex> lk(mu_);
+    Transaction tx(db_);
+    return tx && write_queue_locked(queue, {current_audio_id, queue_index, position_sec, shuffle, repeat_mode})
+              && tx.commit();
 }
 
 std::vector<std::string> MusicDb::load_search_history() {
@@ -449,6 +496,7 @@ void MusicDb::clear_search_history() {
 }
 
 std::string MusicDb::export_user_backup_json() {
+    if (!is_open()) return {};
     auto liked = load_liked_tracks();
     auto playlists = load_playlists();
     auto followed = load_followed_artists();
@@ -507,116 +555,119 @@ std::string MusicDb::export_user_backup_json() {
     return root.dump(2);
 }
 
-bool MusicDb::import_user_backup_json(const std::string& json_str, std::string& summary_out) {
+bool MusicDb::import_user_backup_json(const std::string& json_str, std::string& summary_out, bool* queue_replaced) {
+    if (queue_replaced) *queue_replaced = false;
     auto j = nlohmann::json::parse(json_str, nullptr, false);
     if (j.is_discarded() || !j.is_object()) {
         summary_out = "Invalid JSON backup format";
         return false;
     }
 
-    auto json_to_track = [](const nlohmann::json& o) -> Track {
-        Track t{};
-        t.id           = o.value("id", std::string{});
-        t.title        = o.value("title", std::string{});
-        t.artist       = o.value("artist", std::string{});
-        t.album        = o.value("album", std::string{});
-        t.artwork_url  = o.value("artwork_url", std::string{});
-        t.duration_sec = o.value("duration_sec", 210.0f);
-        t.accent_a     = unpack_color(o.value("accent_a", static_cast<int64_t>(0x2A2A32)));
-        t.accent_b     = unpack_color(o.value("accent_b", static_cast<int64_t>(0x121216)));
-        t.plays        = "YouTube Music";
-        return t;
-    };
-
-    size_t n_liked = 0, n_pl = 0, n_art = 0, n_q = 0;
-
-    if (j.contains("user_liked") && j["user_liked"].is_array()) {
-        for (const auto& item : j["user_liked"]) {
-            if (!item.is_object()) continue;
-            Track t = json_to_track(item);
-            if (!t.id.empty()) {
-                set_liked(t, true);
-                ++n_liked;
-            }
+    summary_out = "Invalid or unsupported Pixel0Music backup";
+    if (j.value("app", nlohmann::json{}) != "Pixel0Music" ||
+        !j.contains("schema_version") || !j["schema_version"].is_number_integer() ||
+        j["schema_version"] != 1) return false;
+    bool has_data = false;
+    for (const char* key : {"user_liked", "user_playlists", "user_followed_artists",
+                            "user_queue", "user_search_history"}) {
+        if (j.contains(key)) {
+            if (!j[key].is_array()) return false;
+            has_data = true;
         }
     }
+    if (!has_data || (j.contains("user_playback_state") &&
+        (!j.contains("user_queue") || !j["user_playback_state"].is_object()))) return false;
 
-    if (j.contains("user_playlists") && j["user_playlists"].is_array()) {
-        std::vector<UserPlaylist> restored = load_playlists();
-        std::unordered_map<std::string, size_t> by_id;
-        for (size_t i = 0; i < restored.size(); ++i) by_id[restored[i].id] = i;
-        for (const auto& plo : j["user_playlists"]) {
-            if (!plo.is_object()) continue;
-            UserPlaylist pl{};
-            pl.id   = plo.value("id", std::string{});
-            pl.name = plo.value("name", std::string{});
-            if (pl.id.empty() || pl.name.empty()) continue;
-            if (plo.contains("tracks") && plo["tracks"].is_array()) {
-                for (const auto& to : plo["tracks"]) {
-                    if (!to.is_object()) continue;
-                    Track t = json_to_track(to);
-                    if (!t.id.empty()) pl.tracks.push_back(std::move(t));
-                }
-            }
-            if (auto it = by_id.find(pl.id); it != by_id.end()) {
-                restored[it->second] = std::move(pl);
-            } else {
-                by_id[pl.id] = restored.size();
-                restored.push_back(std::move(pl));
-            }
-            ++n_pl;
+    std::vector<Track> liked, queue;
+    std::vector<UserPlaylist> playlists;
+    std::vector<FollowedArtist> artists;
+    std::vector<std::string> searches;
+    PersistedPlaybackState state;
+    try {
+        auto required = [](const nlohmann::json& item, const char* key) {
+            auto value = item.at(key).get<std::string>();
+            if (value.empty() || value.find('\0') != std::string::npos)
+                throw std::invalid_argument("Empty or invalid field");
+            return value;
+        };
+        auto track = [&](const nlohmann::json& item) {
+            Track t{};
+            t.id = required(item, "id");
+            if (t.id.find_first_of("/\\") != std::string::npos) throw std::invalid_argument("Invalid ID");
+            t.title = item.value("title", std::string{});
+            t.artist = item.value("artist", std::string{});
+            t.album = item.value("album", std::string{});
+            t.artwork_url = item.value("artwork_url", std::string{});
+            t.duration_sec = item.value("duration_sec", 210.0f);
+            if (!std::isfinite(t.duration_sec) || t.duration_sec < 0) throw std::invalid_argument("Invalid duration");
+            t.accent_a = unpack_color(item.value("accent_a", int64_t(0x2A2A32)));
+            t.accent_b = unpack_color(item.value("accent_b", int64_t(0x121216)));
+            return t;
+        };
+        std::unordered_set<std::string> ids;
+        for (const auto& item : j["user_liked"]) liked.push_back(track(item));
+        for (const auto& item : j["user_playlists"]) {
+            UserPlaylist pl{required(item, "id"), required(item, "name"), {}};
+            if (!ids.insert(pl.id).second || !item.at("tracks").is_array()) return false;
+            for (const auto& entry : item["tracks"]) pl.tracks.push_back(track(entry));
+            playlists.push_back(std::move(pl));
         }
-        save_playlists(restored);
+        for (const auto& item : j["user_followed_artists"])
+            artists.push_back({required(item, "name"), item.value("avatar_url", std::string{})});
+        for (const auto& item : j["user_search_history"]) searches.push_back(item.get<std::string>());
+        for (const auto& item : j["user_queue"]) queue.push_back(track(item));
+        if (!queue.empty()) state.current_audio_id = queue.front().id;
+        if (j.contains("user_playback_state")) {
+            const auto& ps = j.at("user_playback_state");
+            if ((ps.contains("queue_index") && !ps["queue_index"].is_number_unsigned()) ||
+                (ps.contains("repeat_mode") && (!ps["repeat_mode"].is_number_unsigned() || ps["repeat_mode"] > 2))) return false;
+            state.queue_index = ps.value("queue_index", size_t{0});
+            if (state.queue_index >= std::max(size_t{1}, queue.size())) return false;
+            if (!queue.empty()) state.current_audio_id = queue[state.queue_index].id;
+            const auto saved_id = ps.value("current_audio_id", std::string{});
+            if (!saved_id.empty() && saved_id != state.current_audio_id) return false;
+            state.position_sec = ps.value("position_sec", 0.0f);
+            if (!std::isfinite(state.position_sec) || state.position_sec < 0.0f) return false;
+            state.shuffle = ps.value("shuffle", false);
+            state.repeat_mode = ps.value("repeat_mode", 0);
+        }
+    } catch (const nlohmann::json::exception&) {
+        return false;
+    } catch (const std::invalid_argument&) {
+        return false;
     }
 
-    if (j.contains("user_followed_artists") && j["user_followed_artists"].is_array()) {
-        for (const auto& fa : j["user_followed_artists"]) {
-            if (!fa.is_object()) continue;
-            std::string name = fa.value("name", std::string{});
-            std::string av   = fa.value("avatar_url", std::string{});
-            if (!name.empty()) {
-                set_artist_followed(name, av, true);
-                ++n_art;
-            }
-        }
+    // Merge named collections. Replace only matching playlist IDs and a supplied,
+    // non-empty queue. Locks are acquired once, after parsing the entire input.
+    std::lock_guard<std::mutex> lk(mu_);
+    summary_out = "Library unavailable or restore failed";
+    Transaction tx(db_);
+    if (!tx) return false;
+    int64_t ts = now_epoch();
+    for (const auto& t : liked) {
+        if (!upsert_audio_locked(t) ||
+            !execute(db_, "INSERT OR REPLACE INTO user_liked(audio_id,liked_at) VALUES(?,?)", t.id, ts--)) return false;
     }
-
-    if (j.contains("user_queue") && j["user_queue"].is_array()) {
-        std::vector<Track> q;
-        for (const auto& to : j["user_queue"]) {
-            if (!to.is_object()) continue;
-            Track t = json_to_track(to);
-            if (!t.id.empty()) q.push_back(std::move(t));
-        }
-        n_q = q.size();
-        if (!q.empty()) {
-            std::string cid = q[0].id;
-            size_t qidx = 0;
-            float pos = 0.0f;
-            bool shuf = false;
-            int rep = 0;
-            if (j.contains("user_playback_state") && j["user_playback_state"].is_object()) {
-                const auto& ps = j["user_playback_state"];
-                cid  = ps.value("current_audio_id", cid);
-                qidx = ps.value("queue_index", static_cast<size_t>(0));
-                pos  = ps.value("position_sec", 0.0f);
-                shuf = ps.value("shuffle", false);
-                rep  = ps.value("repeat_mode", 0);
-            }
-            save_queue_and_state(q, cid, qidx, pos, shuf, rep);
-        }
+    ts = now_epoch();
+    for (const auto& pl : playlists) {
+        if (!execute(db_, "DELETE FROM user_playlists WHERE id=?", pl.id) ||
+            !write_playlist_locked(pl, ts--)) return false;
     }
-
-    if (j.contains("user_search_history") && j["user_search_history"].is_array()) {
-        for (const auto& sq : j["user_search_history"]) {
-            if (sq.is_string() && !sq.get<std::string>().empty()) {
-                record_search(sq.get<std::string>());
-            }
-        }
+    ts = now_epoch();
+    for (const auto& a : artists) {
+        if (!execute(db_, "INSERT OR REPLACE INTO user_followed_artists(artist_name,avatar_url,followed_at) VALUES(?,?,?)",
+                     a.name, a.avatar_url, ts--)) return false;
     }
-
-    summary_out = std::to_string(n_pl) + " playlists, " + std::to_string(n_liked) +
-                  " liked, " + std::to_string(n_art) + " artists, " + std::to_string(n_q) + " queued";
+    ts = now_epoch();
+    for (const auto& query : searches) {
+        if (query.empty() || !execute(db_, "INSERT OR REPLACE INTO user_search_history(query,searched_at) VALUES(?,?)",
+                                     query, ts--)) return false;
+    }
+    if (!queue.empty() && !write_queue_locked(queue, state)) return false;
+    if (!tx.commit()) return false;
+    if (queue_replaced) *queue_replaced = !queue.empty();
+    summary_out = std::to_string(playlists.size()) + " playlists, " + std::to_string(liked.size()) +
+                  " liked, " + std::to_string(artists.size()) + " artists, " + std::to_string(queue.size()) + " queued";
     return true;
 }
 
