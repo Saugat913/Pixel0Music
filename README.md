@@ -5,19 +5,19 @@
 <h1 align="center">Pixel0Music</h1>
 
 <p align="center">
-  <strong>Official flagship tech demo for the <a href="https://github.com/sudarshan0sharma/Pixel0">Pixel0</a> C++23 cross-platform UI framework.</strong><br/>
+  <strong>Official flagship tech demo for the <a href="https://github.com/Saugat913/Pixel0">Pixel0</a> C++23 cross-platform UI framework.</strong><br/>
   Built to prove rapid cross-platform development, ultra-low resource footprint, and native GPU + OS hardware integration across Android, iOS, Windows, macOS, and Linux from a single C++23 codebase.
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Status-Experimental%20Tech%20Demo-orange?style=flat-square" alt="Experimental Tech Demo" />
-  <a href="https://github.com/sudarshan0sharma/Pixel0"><img src="https://img.shields.io/badge/Built%20With-Pixel0%20C%2B%2B23-00599C?style=flat-square" alt="Pixel0 C++23" /></a>
+  <a href="https://github.com/Saugat913/Pixel0"><img src="https://img.shields.io/badge/Built%20With-Pixel0%20C%2B%2B23-00599C?style=flat-square" alt="Pixel0 C++23" /></a>
   <img src="https://img.shields.io/badge/Footprint-%3C10%20MB%20Native-1ED760?style=flat-square" alt="Low Footprint" />
   <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" />
 </p>
 
 > [!NOTE]
-> **Experimental Tech Demo**: Pixel0Music is an early-development showcase built to stress-test the **[Pixel0](https://github.com/sudarshan0sharma/Pixel0)** framework in a real, feature-rich media application. Feedback, bug reports, and pull requests are welcome.
+> **Experimental Tech Demo**: Pixel0Music is an early-development showcase built to stress-test the **[Pixel0](https://github.com/Saugat913/Pixel0)** framework in a real, feature-rich media application. Feedback, bug reports, and pull requests are welcome.
 
 ---
 
@@ -149,12 +149,12 @@
 
 ## Building From Source
 
-Pixel0Music links directly against the **[Pixel0](https://github.com/sudarshan0sharma/Pixel0)** SDK (`PIXELZERO_SDK_DIR`, or automatically via `../../` when cloned inside `Pixel0/examples/music`).
+Pixel0Music links directly against the **[Pixel0](https://github.com/Saugat913/Pixel0)** SDK (`PIXELZERO_SDK_DIR`, or automatically via `../../` when cloned inside `Pixel0/examples/music`).
 
 ```bash
 # Clone the Pixel0 framework and place Pixel0Music inside examples/music
-git clone https://github.com/sudarshan0sharma/Pixel0.git
-git clone https://github.com/sudarshan0sharma/Pixel0Music.git Pixel0/examples/music
+git clone https://github.com/Saugat913/Pixel0.git
+git clone https://github.com/Saugat913/Pixel0Music.git Pixel0/examples/music
 cd Pixel0/examples/music
 ```
 
@@ -202,7 +202,7 @@ ctest --test-dir build -R music_library --output-on-failure
 
 ## Contributing & Feedback
 
-This project is an experimental showcase built on [Pixel0](https://github.com/sudarshan0sharma/Pixel0). Contributions and feedback are welcome:
+This project is an experimental showcase built on [Pixel0](https://github.com/Saugat913/Pixel0). Contributions and feedback are welcome:
 
 - **Bug / Known Issue**: Open an Issue titled **`issue/<short-title>`** with platform and reproduction steps.
 - **Feature Request**: Open an Issue titled **`feature/<short-title>`**.
