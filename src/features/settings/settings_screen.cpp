@@ -538,6 +538,51 @@ Widget build_settings_screen() {
     std::vector<Widget> controls;
     controls.push_back(sp_switch_row("learn", Icons.music, "Learn from listening", "Use plays and early skips on this device",
         taste.learn, [](){ Provider<PlayerProvider>::of().edit_taste([](Taste& t){ t.learn=!t.learn; }); }));
+    {
+        std::vector<Widget> mode_pills;
+        for (int i = 0; i < 3; ++i) {
+            const bool active = (taste.discovery == i);
+            mode_pills.push_back(Expanded({
+                .flex = 1.0f,
+                .children = {
+                    Button({
+                        .label = i == 0 ? "Familiar" : i == 1 ? "Balanced" : "Explore",
+                        .height = 38.0f,
+                        .corner_radius = 19.0f,
+                        .font_size = 13.0f,
+                        .weight = FontWeight::SemiBold,
+                        .color = active ? kSpotifyGreen : Color{255, 255, 255, 16},
+                        .text_color = active ? Color::from_rgb(0x000000) : Color::from_rgb(0xFFFFFF),
+                        .on_tap = [i]() {
+                            Provider<PlayerProvider>::of().edit_taste([i](Taste& t) { t.discovery = i; });
+                        }
+                    })
+                }
+            }));
+        }
+        controls.push_back(Container({
+            .padding = EdgeInsets::symmetric(12.0f, 11.0f),
+            .corner_radius = 12.0f,
+            .color = Color{255, 255, 255, 8},
+            .children = {
+                Column({
+                    .gap = 10.0f,
+                    .cross_axis = CrossAxisAlignment::Stretch,
+                    .children = {
+                        Column({
+                            .gap = 2.0f,
+                            .cross_axis = CrossAxisAlignment::Stretch,
+                            .children = {
+                                Text("Discovery mix", {.font_size = 15.0f, .weight = FontWeight::SemiBold, .color = Color::from_rgb(0xFFFFFF)}),
+                                Text("Balance familiar favorites with new tracks", {.font_size = 12.5f, .color = Color::from_rgb(0xA7A7AE)})
+                            }
+                        }),
+                        Row({.gap = 6.0f, .children = std::move(mode_pills)})
+                    }
+                })
+            }
+        }));
+    }
     for (bool genres : {false,true}) {
         const auto count = genres ? taste.genres.size() : taste.languages.size();
         controls.push_back(sp_setting_row(genres ? Icons.music : Icons.globe,

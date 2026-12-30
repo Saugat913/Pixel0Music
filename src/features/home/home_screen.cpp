@@ -476,19 +476,6 @@ Widget build_home_screen() {
         }
     }));
 
-    const auto mode = player.taste().discovery;
-    std::vector<Widget> choices;
-    for (int i=0; i<3; ++i) {
-        choices.push_back(Expanded({.flex=1, .children={Button({
-            .label = i==0 ? "Familiar" : i==1 ? "Balanced" : "Explore",
-            .height=44.0f, .corner_radius=22.0f,
-            .color=Color::from_rgb(i==mode ? 0x67EDAB : 0x232329),
-            .text_color=Color::from_rgb(i==mode ? 0x082417 : 0xFFFFFF),
-            .on_tap=[i](){Provider<PlayerProvider>::of().edit_taste([i](Taste& t){t.discovery=i;});}
-        })}}));
-    }
-    home_children.push_back(Padding({.padding=EdgeInsets::symmetric(12.0f,0.0f),
-        .children={Row({.gap=6.0f,.children=std::move(choices)})}}));
     if (tracks.empty()) home_children.push_back(Padding({.padding=EdgeInsets::all(16.0f),
         .children={Text("Like songs or follow artists to shape this mix. Pull down to refresh.",
             {.font_size=15.0f,.color=Color::from_rgb(0xBDBDC6)})}}));
