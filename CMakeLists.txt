@@ -3,7 +3,7 @@ project(pixelzero_music LANGUAGES C CXX)
 
 set(PIXELZERO_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(PIXELZERO_BUILD_CLI OFF CACHE BOOL "" FORCE)
-set(PIXELZERO_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../.." CACHE PATH "Pixel0 SDK source directory")
+set(PIXELZERO_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../framework" CACHE PATH "Pixel0 SDK source directory")
 add_subdirectory("${PIXELZERO_SDK_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/pixelzero_sdk")
 
 set(YTMCPP_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/external/ytmcpp/ytmcpp")

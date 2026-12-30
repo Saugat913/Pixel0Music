@@ -84,7 +84,7 @@ ExpressiveApp create_aeri_app() {
             .max_height = 0,
             .fullscreen = false,
             .resizable = true,
-            .title_bar = TitleBarStyle::CustomDefault,
+            .title_bar = TitleBarStyle::NativeOS,
             .title_bar_title = "Music",
             .title_bar_icon_path = CacheManager::instance().cache_dir() + "/app_logo.png",
             .minimize_to_tray_on_close = true,
